@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+
+# Virtual env
+.venv/
+
+# Experiment outputs / logs (regenerable)
+outputs/
+*.log
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Claude session / venv artifacts
+.claude/
+.venv-omnisafe/
+.venv-omnisafe-gpu/
+.venv-omnisafe-constraints.txt

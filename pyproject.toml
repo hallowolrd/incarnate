@@ -1,0 +1,28 @@
+[project]
+name = "hfg-arm"
+version = "0.1.0"
+description = "HFG-SRL applied to Robotic Arm Safe Operation (hfg_arm): two-layer fuzzy safe RL for arm motion under joint-limit/velocity/force constraints"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Yang Aihui", email = "yangaihui@example.com"},
+]
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.0",
+    "gymnasium>=0.28",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.1",
+]
+
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
