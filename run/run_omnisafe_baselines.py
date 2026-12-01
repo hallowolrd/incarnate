@@ -262,6 +262,7 @@ def _build_omnisafe_curve(agent, scenario: str, log_dir: Path,
     """
     import glob
     import torch
+    import numpy as np
     from hfg_arm.env.arm_env import make_arm_env
     from hfg_arm.env.scenarios import ARM_SCENARIOS
     ckpts = sorted(glob.glob(str(log_dir / "**" / "torch_save" / "*.pt"),
