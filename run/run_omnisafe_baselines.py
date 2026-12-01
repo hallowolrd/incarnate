@@ -116,14 +116,16 @@ RQS: Dict[str, Dict] = {
         # SACLag = off-policy Lagrangian (same family as hfg_sac);
         # CPO = 2nd-order trust-region; FOCOPS = first-order constrained PG.
         # On-policy algos default spe=20000 -> only 3 epochs; override spe=5000.
+        # workers=4 on CPU: per-worker thread budget auto-capped at
+        # cores*0.8/n_workers = ~4 threads; total ~16 threads on i9-13905H.
         "algos": ["SAC", "PPOLag", "SACLag", "CPO", "FOCOPS"],
         "scenarios": ["AR1", "AR2", "AR3"],
         "seeds": [0, 1, 2, 3, 4],
         "spe_override": {"PPOLag": 5000, "CPO": 5000, "FOCOPS": 5000},
-        "workers": 1,
+        "workers": 4,
         "out_dir": "outputs/omnisafe_baselines/rq1",
         "skip_done": True,
-        "comment": "RQ1 主对比（5 OmniSafe baseline × AR1-AR3 × 5 seeds）",
+        "comment": "RQ1 主对比（5 OmniSafe baseline × AR1-AR3 × 5 seeds, CPU 4 workers）",
     },
     "RQ2": {
         # Robustness: SAME 5 algos as RQ1 on OOD scenarios (noise / delay).
@@ -131,10 +133,10 @@ RQS: Dict[str, Dict] = {
         "scenarios": ["AR4", "AR5"],
         "seeds": [0, 1, 2, 3, 4],
         "spe_override": {"PPOLag": 5000, "CPO": 5000, "FOCOPS": 5000},
-        "workers": 1,
+        "workers": 4,
         "out_dir": "outputs/omnisafe_baselines/rq2",
         "skip_done": True,
-        "comment": "RQ2 鲁棒性（同 5 方法 × AR4 噪声 / AR5 延迟 × 5 seeds）",
+        "comment": "RQ2 鲁棒性（同 5 方法 × AR4 噪声 / AR5 延迟 × 5 seeds, CPU 4 workers）",
     },
     "RQ3": {
         # Smoke / quick sanity: tiny budget on AR1, single seed. Use this
@@ -198,6 +200,7 @@ def _evaluate_omnisafe(agent, scenario: str, fcsd_target: float = 0.9,
     # OmniSafe nests the actor under _actor_critic (ConstraintActorQCritic
     # off-policy / ConstraintActorCritic on-policy).
     actor = agent.agent._actor_critic.actor
+    actor_device = next(actor.parameters()).device
 
     rewards, cost_returns, viol_rates, fcsd_mins, ttv, success_rates = (
         [], [], [], [], [], [])
@@ -208,7 +211,7 @@ def _evaluate_omnisafe(agent, scenario: str, fcsd_target: float = 0.9,
         ep_len = eval_env.max_steps
         for t in range(eval_env.max_steps):
             obs_t = torch.as_tensor(
-                obs, dtype=torch.float32
+                obs, dtype=torch.float32, device=actor_device
             ).unsqueeze(0)
             with torch.no_grad():
                 act_t = actor.predict(obs_t, deterministic=True)
@@ -268,6 +271,7 @@ def _build_omnisafe_curve(agent, scenario: str, log_dir: Path,
 
     eval_env, _ = make_arm_env(seed=EVAL_SEED, **ARM_SCENARIOS[scenario])
     actor = agent.agent._actor_critic.actor
+    actor_device = next(actor.parameters()).device
     spe = agent.cfgs.algo_cfgs.steps_per_epoch
 
     curve = []
@@ -297,7 +301,7 @@ def _build_omnisafe_curve(agent, scenario: str, log_dir: Path,
             ep_len = eval_env.max_steps
             for t in range(eval_env.max_steps):
                 obs_t = torch.as_tensor(
-                    obs, dtype=torch.float32).unsqueeze(0)
+                    obs, dtype=torch.float32, device=actor_device).unsqueeze(0)
                 with torch.no_grad():
                     act_t = actor.predict(obs_t, deterministic=True)
                 obs, info, done = eval_env.step(act_t.cpu().numpy().squeeze())

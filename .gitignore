@@ -10,6 +10,7 @@ __pycache__/
 # Experiment outputs / logs (regenerable)
 outputs/
 *.log
+outputs_refactor_hfg_arm_experiment_pipeline_overhaul
 
 # Tooling
 .pytest_cache/

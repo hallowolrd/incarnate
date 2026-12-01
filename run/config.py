@@ -14,8 +14,13 @@ import os
 
 
 def _resolve_device() -> str:
-    """Resolve 'auto' / env var to a concrete torch device string."""
-    raw = os.environ.get("DEVICE", "auto")
+    """Resolve 'auto' / env var to a concrete torch device string.
+
+    Default is 'cpu': for the arm env's 256x256 MLP + NumPy rollout, CPU
+    parallel (4 workers) is ~3x faster than CUDA serial on this box.
+    Set DEVICE=cuda:0 to opt back into GPU.
+    """
+    raw = os.environ.get("DEVICE", "cpu")
     if raw != "auto":
         return raw
     try:

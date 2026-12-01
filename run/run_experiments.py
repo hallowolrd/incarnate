@@ -251,7 +251,9 @@ def main() -> None:
                    help="Ablation E: enable KR-Dual W2 worst-case cost-critic bonus with given initial radius (e.g. 0.1).")
     p.add_argument("--learn-membership", action="store_true",
                    help="Ablation F: enable MembershipAdapter (learnable sigmoid anchors) with L2 reg toward expert priors.")
-    p.add_argument("--device", default="auto")
+    # Default CPU: arm env 256x256 MLP + NumPy rollout benefits more from
+    # parallel CPU workers than from CUDA on this laptop GPU.
+    p.add_argument("--device", default="cpu")
     p.add_argument("--out-dir", default="outputs/experiments")
     args = p.parse_args()
 
