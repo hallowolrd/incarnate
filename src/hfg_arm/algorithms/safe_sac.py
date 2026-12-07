@@ -1,12 +1,32 @@
 """Safe SAC baseline with standard Lagrangian constraint handling.
 
-Standard constrained SAC using Lagrangian relaxation as a baseline
-for comparison with HFG-SAC.
+Standard constrained SAC (SAC-Lag) used as a baseline for comparison with
+HFG-SAC. Calibrated to the same per-step budget rho as HFG-SAC so the
+constraint semantics are like-for-like.
+
+Calibration history (root-cause fix 2026-12-05):
+- Original implementation had three bugs:
+  1. No cost critic: actor loss only contained Q(reward), the Lagrange
+     multiplier only modified the Q *target*, so the actor never saw a
+     direct cost gradient.
+  2. ``target_constraint = 0``: the env's per-step FCSD deficit is
+     O(0.0005..0.05), so 0 is unreachable; lambda could only climb.
+  3. ``log_lambda`` optimized with Adam lr=1e-3: 12k steps only moved
+     log_lambda by ~3 e-folds, far too slow for safety to engage.
+- Fixes:
+  - Add a twin-Q cost critic (same architecture as HFG-SAC's cost_critic)
+    trained on the per-step FCSD deficit.
+  - Actor loss includes ``-lambda * cost_hat(s, new_action)`` directly.
+  - Lambda updated in log-space with additive ascent
+    ``log_lambda += lr * (mean_per_step_cost - rho)``, clamped to
+    ``[log(lambda_min), log(lambda_max)]``.
+  - rho = 0.01 (matches HFG-SAC's per-step soft-cost budget).
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 from typing import Dict, Tuple
 
@@ -25,11 +45,7 @@ logger = logging.getLogger(__name__)
 
 @register_agent("safe_sac")
 class SafeSAC(BaseAgent):
-    """Safe SAC with Lagrangian constraint relaxation.
-
-    Standard SAC + constraint cost + Lagrange multiplier for constraint satisfaction.
-    Baseline for comparison with HFG-SAC.
-    """
+    """SAC-Lag: SAC + twin cost critic + log-space Lagrangian multiplier."""
 
     def __init__(
         self,
@@ -42,33 +58,57 @@ class SafeSAC(BaseAgent):
         super().__init__(cfg, obs_dim, act_dim, action_space_high, device)
         a = cfg.algorithm
 
-        # Networks
+        # Networks (reward).
         self.actor = SquashedGaussianActor(
             obs_dim, act_dim, a.hidden_dims, a.activation
         ).to(device)
-
         self.critic = TwinQNetwork(
             obs_dim, act_dim, a.hidden_dims, a.activation
         ).to(device)
-
         self.critic_target = TwinQNetwork(
             obs_dim, act_dim, a.hidden_dims, a.activation
         ).to(device)
         self.critic_target.load_state_dict(self.critic.state_dict())
 
-        # Entropy temperature (alpha)
-        self.target_entropy = -act_dim  # heuristic from SAC paper
+        # Networks (cost): twin-Q Bellman on per-step FCSD deficit, same
+        # architecture / gamma / tau as the reward critic. C_hat is a
+        # CUMULATIVE cost estimate (horizon ~1/(1-gamma)~100).
+        self.cost_critic = TwinQNetwork(
+            obs_dim, act_dim, a.hidden_dims, a.activation
+        ).to(device)
+        self.cost_critic_target = TwinQNetwork(
+            obs_dim, act_dim, a.hidden_dims, a.activation
+        ).to(device)
+        self.cost_critic_target.load_state_dict(self.cost_critic.state_dict())
+
+        # Entropy temperature.
+        self.target_entropy = -act_dim
         self.log_alpha = torch.tensor(np.log(a.alpha), requires_grad=True, device=device)
 
-        # Lagrange multiplier for constraint
-        self.target_constraint = 0.0  # zero violation target
-        self.log_lambda = torch.tensor(np.log(1.0), requires_grad=True, device=device)
+        # Lagrange multiplier (log-space additive ascent, NOT Adam).
+        # Calibrated against HFG-SAC: per-step budget rho=0.01, lambda_max=3.0
+        # so the penalty lambda * C_hat is ~3% of the SAC task term at
+        # equilibrium (same regime as HFG-SAC lambda_max=3).
+        self.rho: float = 0.01  # per-step FCSD deficit budget
+        self.lambda_lr: float = 0.02  # log-space ascent rate
+        self.lambda_min: float = 0.0
+        self.lambda_max: float = 3.0
+        self.log_lambda_val: float = math.log(1.0)  # lambda_init = 1.0
 
-        # Optimizers
+        # Per-step cost signal (matches HFG-SAC's B2 hard/soft split).
+        f = cfg.fuzzy
+        self.hard_thresh = getattr(f, "hard_violation_threshold", 0.5)
+        self.hard_w = getattr(f, "hard_violation_cost_weight", 1.0)
+        self.soft_w = getattr(f, "soft_violation_cost_weight", 0.1)
+        self.fcsd_target = getattr(f, "fcsd_target", 0.9)
+
+        # Optimizers.
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=a.lr_actor)
         self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=a.lr_critic)
+        self.cost_critic_optimizer = optim.Adam(
+            self.cost_critic.parameters(), lr=a.lr_critic
+        )
         self.alpha_optimizer = optim.Adam([self.log_alpha], lr=a.lr_alpha)
-        self.lambda_optimizer = optim.Adam([self.log_lambda], lr=1e-3)
 
         self.gamma = a.gamma
         self.tau = a.tau
@@ -80,8 +120,8 @@ class SafeSAC(BaseAgent):
         return self.log_alpha.exp()
 
     @property
-    def lambda_val(self) -> torch.Tensor:
-        return self.log_lambda.exp().clamp(min=0.0, max=100.0)
+    def lambda_val(self) -> float:
+        return math.exp(self.log_lambda_val)
 
     def select_action(
         self,
@@ -92,72 +132,112 @@ class SafeSAC(BaseAgent):
         with torch.no_grad():
             action, _, _ = self.actor.sample(state_t, deterministic=deterministic)
         action = action.cpu().numpy()[0]
-        # Scale to action space range
-        action = action * self.action_space_high.cpu().numpy()
-        return action
+        return action * self.action_space_high.cpu().numpy()
+
+    def _per_step_cost(self, fcsd_min: torch.Tensor) -> torch.Tensor:
+        """Per-step FCSD deficit (B2 hard/soft split, same as HFG-SAC)."""
+        hard_mask = (fcsd_min < self.hard_thresh).float()
+        soft_deficit = torch.clamp(self.fcsd_target - fcsd_min, min=0.0)
+        return hard_mask * self.hard_w + (1.0 - hard_mask) * self.soft_w * soft_deficit
 
     def update(self, batch: Dict[str, torch.Tensor], step: int) -> Dict[str, float]:
-        # Batch already on device (replay buffer stores tensors on device).
         obs = batch["observations"]
         actions = batch["actions"]
-        rewards = batch["rewards"]
+        rewards = batch["rewards"].view(-1)
         next_obs = batch["next_observations"]
-        dones = batch["dones"]
-        constraint_costs = batch.get("constraint_costs", torch.zeros_like(rewards))
+        dones = batch["dones"].view(-1)
+        fcsd_min = batch.get("fcsd_min", torch.ones_like(rewards)).view(-1)
 
-        # --- Critic Update ---
+        # --- Reward critic target ---
         with torch.no_grad():
             next_actions, next_log_probs, _ = self.actor.sample(next_obs)
-            next_q1, next_q2 = self.critic_target(next_obs, next_actions)
+            # Buffer stores actions scaled by action_space_high; critic expects
+            # the same scale. Scale actor samples before feeding the critic.
+            next_actions_scaled = next_actions * self.action_space_high
+            next_q1, next_q2 = self.critic_target(next_obs, next_actions_scaled)
             next_q = (
-                torch.min(next_q1, next_q2) - self.alpha * next_log_probs
-            ).squeeze(-1)
-            target_q = rewards + self.gamma * (1 - dones) * next_q
-            # Subtract lambda * constraint cost
-            target_q = target_q - self.lambda_val * constraint_costs
+                torch.min(next_q1, next_q2).squeeze(-1)
+                - self.alpha * next_log_probs.squeeze(-1)
+            )
+            target_q = rewards + self.gamma * (1.0 - dones) * next_q
 
         current_q1, current_q2 = self.critic(obs, actions)
         critic_loss = (
             F.mse_loss(current_q1.squeeze(-1), target_q)
             + F.mse_loss(current_q2.squeeze(-1), target_q)
         )
-
         self.critic_optimizer.zero_grad()
         critic_loss.backward()
         self.critic_optimizer.step()
 
-        # --- Actor Update ---
-        new_actions, log_probs, _ = self.actor.sample(obs)
-        q1_new, q2_new = self.critic(obs, new_actions)
-        min_q_new = torch.min(q1_new, q2_new)
+        # --- Cost critic target ---
+        per_step_cost = self._per_step_cost(fcsd_min)
+        with torch.no_grad():
+            nc1, nc2 = self.cost_critic_target(next_obs, next_actions_scaled)
+            next_c = torch.min(nc1, nc2).squeeze(-1)
+            target_c = per_step_cost.detach() + self.gamma * (1.0 - dones) * next_c
 
-        # Actor loss: maximize Q - alpha * log_prob - lambda * constraint_estimate
-        actor_loss = (self.alpha * log_probs - min_q_new).mean()
-        # Note: constraint cost for new actions would need model; approximate via batch
+        cc1, cc2 = self.cost_critic(obs, actions)
+        cost_critic_loss = (
+            F.mse_loss(cc1.squeeze(-1), target_c)
+            + F.mse_loss(cc2.squeeze(-1), target_c)
+        )
+        self.cost_critic_optimizer.zero_grad()
+        cost_critic_loss.backward()
+        self.cost_critic_optimizer.step()
+
+        # --- Actor update: Q - alpha*log_p - lambda * C_hat(s, a_new) ---
+        new_actions, log_probs, _ = self.actor.sample(obs)
+        new_actions_scaled = new_actions * self.action_space_high
+        q1_new, q2_new = self.critic(obs, new_actions_scaled)
+        min_q_new = torch.min(q1_new, q2_new).squeeze(-1)
+        ac1, ac2 = self.cost_critic(obs, new_actions_scaled)
+        cost_hat_new = torch.min(ac1, ac2).squeeze(-1)
+
+        # Warmup: hold lambda at 0 for first N updates so the actor learns
+        # the basic reach task before safety pressure engages (matches HFG-SAC).
+        warmup_steps = 5000
+        lam_scale = 0.0 if (warmup_steps > 0 and step < warmup_steps) else 1.0
+
+        # Normalize cumulative cost_hat by horizon (1-gamma) so the penalty
+        # scale is comparable to Q (per-step equivalent cost).
+        cost_hat_per_step = cost_hat_new * (1.0 - self.gamma)
+        constraint_penalty = (
+            self.lambda_val * cost_hat_per_step.mean() * lam_scale
+        )
+        # CMDP objective is minimize -Q_r + lambda * Q_c; the safety term is
+        # ADDED (same sign as hfg_sac / wcsac). A minus here would reward the
+        # policy for *increasing* predicted cost.
+        actor_loss = (
+            self.alpha * log_probs - min_q_new
+        ).mean() + constraint_penalty
 
         self.actor_optimizer.zero_grad()
         actor_loss.backward()
         self.actor_optimizer.step()
 
-        # --- Alpha Update ---
+        # --- Alpha update ---
         if self.auto_alpha:
-            alpha_loss = -(self.log_alpha * (log_probs + self.target_entropy).detach()).mean()
+            alpha_loss = -(
+                self.log_alpha * (log_probs + self.target_entropy).detach()
+            ).mean()
             self.alpha_optimizer.zero_grad()
             alpha_loss.backward()
             self.alpha_optimizer.step()
-        else:
-            alpha_loss = torch.tensor(0.0)
 
-        # --- Lambda Update (Lagrangian) ---
-        avg_constraint = constraint_costs.mean()
-        lambda_loss = -self.lambda_val * (self.target_constraint - avg_constraint)
-        # We want to maximize lambda * (constraint - target), i.e. push constraint down
-        # Gradient ascent on lambda: dL/d(lambda) = (constraint - target)
-        self.lambda_optimizer.zero_grad()
-        lambda_loss.backward()
-        self.lambda_optimizer.step()
+        # --- Lambda update (log-space additive ascent on per-step cost) ---
+        with torch.no_grad():
+            mean_per_step = float(per_step_cost.mean().item())
+            # Drive lambda up if the batch average per-step cost exceeds rho.
+            log_growth = self.lambda_lr * (mean_per_step - self.rho)
+            new_log_lambda = self.log_lambda_val + log_growth
+            new_log_lambda = max(
+                math.log(max(self.lambda_min, 1e-8)),
+                min(math.log(self.lambda_max), new_log_lambda),
+            )
+            self.log_lambda_val = new_log_lambda
 
-        # --- Target update ---
+        # --- Target soft updates ---
         if step % self.cfg.algorithm.target_update_interval == 0:
             self._soft_update_target()
 
@@ -165,23 +245,27 @@ class SafeSAC(BaseAgent):
 
         return {
             "critic_loss": critic_loss.item(),
+            "cost_critic_loss": cost_critic_loss.item(),
             "actor_loss": actor_loss.item(),
-            "alpha_loss": alpha_loss.item(),
             "alpha": self.alpha.item(),
-            "lambda": self.lambda_val.item(),
-            "avg_constraint_cost": avg_constraint.item(),
+            "lambda": self.lambda_val,
+            "mean_per_step_cost": mean_per_step,
+            "cost_hat_new": float(cost_hat_new.mean().item()),
         }
 
     def _soft_update_target(self) -> None:
-        """Soft update critic target network."""
         pairs = getattr(self, "_soft_pairs", None)
         if pairs is None:
-            pairs = list(zip(self.critic.parameters(), self.critic_target.parameters()))
+            pairs = [
+                list(zip(self.critic.parameters(), self.critic_target.parameters())),
+                list(zip(self.cost_critic.parameters(), self.cost_critic_target.parameters())),
+            ]
             self._soft_pairs = pairs
-        for param, target_param in pairs:
-            target_param.data.copy_(
-                self.tau * param.data + (1 - self.tau) * target_param.data
-            )
+        for pair_list in pairs:
+            for param, target_param in pair_list:
+                target_param.data.copy_(
+                    self.tau * param.data + (1 - self.tau) * target_param.data
+                )
 
     def save(self, path: str) -> None:
         os.makedirs(path, exist_ok=True)
@@ -189,12 +273,14 @@ class SafeSAC(BaseAgent):
             "actor": self.actor.state_dict(),
             "critic": self.critic.state_dict(),
             "critic_target": self.critic_target.state_dict(),
+            "cost_critic": self.cost_critic.state_dict(),
+            "cost_critic_target": self.cost_critic_target.state_dict(),
             "log_alpha": self.log_alpha,
-            "log_lambda": self.log_lambda,
+            "log_lambda_val": self.log_lambda_val,
             "actor_optim": self.actor_optimizer.state_dict(),
             "critic_optim": self.critic_optimizer.state_dict(),
+            "cost_critic_optim": self.cost_critic_optimizer.state_dict(),
             "alpha_optim": self.alpha_optimizer.state_dict(),
-            "lambda_optim": self.lambda_optimizer.state_dict(),
             "total_steps": self.total_steps,
         }, os.path.join(path, "safe_sac.pt"))
 
@@ -203,20 +289,24 @@ class SafeSAC(BaseAgent):
         self.actor.load_state_dict(ckpt["actor"])
         self.critic.load_state_dict(ckpt["critic"])
         self.critic_target.load_state_dict(ckpt["critic_target"])
+        self.cost_critic.load_state_dict(ckpt["cost_critic"])
+        self.cost_critic_target.load_state_dict(ckpt["cost_critic_target"])
         self.log_alpha.data = ckpt["log_alpha"].data
-        self.log_lambda.data = ckpt["log_lambda"].data
+        self.log_lambda_val = float(ckpt.get("log_lambda_val", math.log(1.0)))
         self.actor_optimizer.load_state_dict(ckpt["actor_optim"])
         self.critic_optimizer.load_state_dict(ckpt["critic_optim"])
+        self.cost_critic_optimizer.load_state_dict(ckpt["cost_critic_optim"])
         self.alpha_optimizer.load_state_dict(ckpt["alpha_optim"])
-        self.lambda_optimizer.load_state_dict(ckpt["lambda_optim"])
         self.total_steps = ckpt["total_steps"]
 
     def train(self) -> None:
         self.actor.train()
         self.critic.train()
+        self.cost_critic.train()
         self._training = True
 
     def eval(self) -> None:
         self.actor.eval()
         self.critic.eval()
+        self.cost_critic.eval()
         self._training = False

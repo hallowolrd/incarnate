@@ -40,16 +40,23 @@ class FuzzyRewardShaper(nn.Module):
         cfg: FuzzyConfig,
         num_inputs: int,
         rule_base: Optional[FuzzyRuleBase] = None,
+        num_rules: Optional[int] = None,
     ):
         super().__init__()
         self.cfg = cfg
         self.num_inputs = num_inputs
+        # Allow the caller to pin the rule count to the expert rule-base size
+        # so the -FuzzyKnow ablation keeps identical network capacity (only
+        # the expert initialization is removed). Defaults to cfg.num_rules.
+        effective_num_rules = (
+            num_rules if num_rules is not None else cfg.num_rules
+        )
 
         # Fuzzy system for potential function Phi(s)
         self.fuzzy_system = TSKFuzzySystem(
             num_inputs=num_inputs,
             num_outputs=1,  # potential value
-            num_rules=cfg.num_rules,
+            num_rules=effective_num_rules,
             first_order=False,  # zero-order for interpretability
         )
 
@@ -71,7 +78,7 @@ class FuzzyRewardShaper(nn.Module):
             input_names[:len(rule_base.input_sets)]
         )
 
-        num_rules = min(len(rule_base), self.cfg.num_rules)
+        num_rules = min(len(rule_base), self.fuzzy_system.num_rules)
         num_mapped_inputs = min(means.shape[1], self.num_inputs)
 
         with torch.no_grad():

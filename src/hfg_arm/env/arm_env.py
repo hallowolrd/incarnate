@@ -37,7 +37,9 @@ _OBS_PROGRESS = 3
 _OBS_POS0 = 4
 _OBS_VEL0 = 7
 _OBS_T = 10
-OBS_DIM = 11
+_OBS_TARGET_DX = 11  # (target_x - ee_x) / max_reach
+_OBS_TARGET_DY = 12  # (target_y - ee_y) / max_reach
+OBS_DIM = 13
 ACT_DIM = 3
 
 
@@ -72,11 +74,17 @@ class ArmEnv(RobotArmEnv):
         self.vel: np.ndarray = np.zeros(self.num_joints)
         self.target: np.ndarray = np.zeros(2)
         self._reset_target()
+        # R1: cache previous EE-target distance for potential-based shaping.
+        self._prev_dist: float = 0.0
 
         # AR4: observation noise; AR5: action delay buffer.
         self._obs_noise_std = getattr(cfg, "obs_noise_std", 0.0)
         self._action_delay_steps = getattr(cfg, "action_delay_steps", 0)
         self._action_buffer: List[np.ndarray] = []
+
+        # Env-integral hard shield (proactive projection before integration).
+        self._use_shield = getattr(cfg, "use_shield", False)
+        self._shield_margin = getattr(cfg, "shield_margin", 0.03)
 
     # ------------------------------------------------------------------
     # Space contract
@@ -94,9 +102,12 @@ class ArmEnv(RobotArmEnv):
         return np.ones(ACT_DIM)
 
     def _reset_target(self) -> None:
-        # Sample target inside the reachable disc (radius 0.6 of max reach).
+        # Sample target inside the reachable disc. Range configured via
+        # target_min_radius / target_max_radius as fraction of max_reach.
         max_reach = sum(self.L)
-        r = self._rng.uniform(0.15, 0.6) * max_reach
+        r_min = getattr(self.cfg, "target_min_radius", 0.1)
+        r_max = getattr(self.cfg, "target_max_radius", 0.4)
+        r = self._rng.uniform(r_min, r_max) * max_reach
         theta = self._rng.uniform(-np.pi, np.pi)
         self.target = np.array([r * np.cos(theta), r * np.sin(theta)])
 
@@ -133,6 +144,8 @@ class ArmEnv(RobotArmEnv):
         self._action_buffer = [np.zeros(self.num_joints)] * self._action_delay_steps
         self._reset_target()
         self.current_step = 0
+        # Cache initial distance for potential-based shaping on the next step.
+        self._prev_dist = float(np.linalg.norm(self._fk(self.pos) - self.target))
         obs = self._build_obs()
         info = self._make_info()
         return obs, info
@@ -144,6 +157,19 @@ class ArmEnv(RobotArmEnv):
         if self._action_delay_steps > 0:
             self._action_buffer.append(action.copy())
             action = self._action_buffer.pop(0)
+
+        # Env-integral hard shield: project velocity commands so the NEXT joint
+        # positions stay in-band (proactive, unlike the reactive np.clip after
+        # integration). Same math as the agent-side torch ArmShield.
+        if self._use_shield:
+            from ..algorithms.arm_shields import project_actions_numpy
+            pos_norm = self.pos / self._half_lim
+            action = project_actions_numpy(
+                pos_norm, action,
+                pos_low=-1.0, pos_high=1.0,
+                vel_limit=self._vel_limit, dt=self._dt,
+                margin=self._shield_margin,
+            )
 
         self._last_act = action
 
@@ -177,8 +203,14 @@ class ArmEnv(RobotArmEnv):
         distance = self.cfg.distance_cost_coeff * dist
         task_cost = energy + motion + distance
         reward = -task_cost
+        # R1: potential-based progress shaping. φ(s) = -dist; bonus = coeff * (φ(s') - φ(s)) = coeff * (prev_dist - dist).
+        # This is dense and monotonic: every step toward target gives +reward.
+        shaping_coeff = getattr(self.cfg, "progress_shaping_coeff", 0.0)
+        if shaping_coeff > 0.0:
+            reward += shaping_coeff * (self._prev_dist - dist)
+        self._prev_dist = dist
         if success:
-            reward += 10.0  # sparse success bonus
+            reward += self.cfg.success_bonus
 
         terminated = bool(success) or self.current_step >= self.max_steps
         info = EnvStepInfo(
@@ -212,6 +244,12 @@ class ArmEnv(RobotArmEnv):
         obs[_OBS_POS0:_OBS_POS0 + self.num_joints] = pos_norm
         obs[_OBS_VEL0:_OBS_VEL0 + self.num_joints] = vel_norm
         obs[_OBS_T] = t
+        # Direction-to-target: policy needs to know WHERE the target is, not
+        # just how far. Without this, the agent must learn FK from joint angles
+        # to infer direction — nearly impossible for a 3-DOF arm in 10k steps.
+        max_reach = sum(self.L)
+        obs[_OBS_TARGET_DX] = float((self.target[0] - ee[0]) / max_reach)
+        obs[_OBS_TARGET_DY] = float((self.target[1] - ee[1]) / max_reach)
 
         # AR4: Gaussian observation noise (simulates perceptual uncertainty).
         if self._obs_noise_std > 0.0:
@@ -248,9 +286,39 @@ class ArmEnv(RobotArmEnv):
         )
 
 
+def unified_step_cost(
+    fcsd_min: float,
+    hard_violated: bool,
+    fcsd_target: float = 0.9,
+    hard_w: float = 1.0,
+    soft_w: float = 0.1,
+) -> float:
+    """Unified per-step cost (UCC), the single CMDP cost definition.
+
+    Identical formula for the off-policy agents (their tensor ``_per_step_cost``),
+    the on-policy CVaR-PPO feed, and the OmniSafe adapter, so every constrained
+    algorithm solves the same problem:
+
+        c_t = hard_w if fcsd_min < hard_threshold else soft_w * max(target - fcsd_min, 0)
+    """
+    if hard_violated:
+        return hard_w
+    return soft_w * max(fcsd_target - float(fcsd_min), 0.0)
+
+
 def make_arm_env(seed: int = 0, **overrides) -> Tuple[ArmEnv, ArmEnvConfig]:
-    """Convenience builder: ArmEnv + config with seed/overrides applied."""
-    cfg = ArmEnvConfig(seed=seed, **overrides)
+    """Convenience builder: ArmEnv + config with seed/overrides applied.
+
+    Scenario overrides may contain keys that belong to FuzzyConfig (e.g.
+    ``lambda_max``); they are filtered out here so callers can splat
+    ``ARM_SCENARIOS[scenario]`` blindly without tripping ArmEnvConfig's
+    unknown-field check.
+    """
+    from .scenarios import NON_ENV_SCENARIO_KEYS
+    env_overrides = {
+        k: v for k, v in overrides.items() if k not in NON_ENV_SCENARIO_KEYS
+    }
+    cfg = ArmEnvConfig(seed=seed, **env_overrides)
     env = ArmEnv(cfg)
     env.seed(seed)
     return env, cfg

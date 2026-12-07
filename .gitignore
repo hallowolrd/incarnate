@@ -10,7 +10,6 @@ __pycache__/
 # Experiment outputs / logs (regenerable)
 outputs/
 *.log
-outputs_refactor_hfg_arm_experiment_pipeline_overhaul
 
 # Tooling
 .pytest_cache/
@@ -22,3 +21,9 @@ outputs_refactor_hfg_arm_experiment_pipeline_overhaul
 .venv-omnisafe/
 .venv-omnisafe-gpu/
 .venv-omnisafe-constraints.txt
+
+# Local experiment result dumps (1.8G, regenerable)
+实验结果/
+outputs/chore(run): default experiment device to CPU with 4-worker parallelism
+outputs_refactor_hfg_arm_experiment_pipeline_overhaul
+outputs_chore(run): default experiment device to CPU with 4-worker parallelism

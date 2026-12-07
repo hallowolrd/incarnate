@@ -34,8 +34,8 @@ def run_runner(script: str, args: list[str]) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--rq", default="RQ1", choices=["RQ1", "RQ2"],
-                    help="which RQ block to run (default: RQ1)")
+    p.add_argument("--rq", default="RQ1", choices=["RQ1", "RQ2", "RQ4"],
+                    help="which RQ block to run (default: RQ1; RQ4 is custom-stack ablations only)")
     p.add_argument("--seeds", type=int, nargs="+", default=None,
                    help="override seeds (default: 0 1 2 3 4)")
     p.add_argument("--steps", type=int, default=None,
@@ -61,7 +61,8 @@ def main() -> None:
 
     if not args.skip_custom:
         run_runner("run.run_hfg_parallel", common)
-    if not args.skip_omnisafe:
+    # RQ4 is custom-stack ablations only; OmniSafe has no equivalent block.
+    if args.rq != "RQ4" and not args.skip_omnisafe:
         run_runner("run.run_omnisafe_baselines", common)
 
 

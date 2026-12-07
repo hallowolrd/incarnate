@@ -23,15 +23,15 @@ import csv
 import json
 import time
 import traceback
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
 
 from hfg_arm.algorithms import make_agent
 from hfg_arm.buffers.replay_buffer import ReplayBuffer
-from hfg_arm.env.arm_env import make_arm_env
-from hfg_arm.env.scenarios import ARM_SCENARIOS
+from hfg_arm.env.arm_env import make_arm_env, unified_step_cost
+from hfg_arm.env.scenarios import ARM_SCENARIOS, NON_ENV_SCENARIO_KEYS
 from hfg_arm.utils.config import (
     AlgorithmConfig,
     ArmEnvConfig,
@@ -54,6 +54,11 @@ def build_cfg(
     use_alpha_gate: bool = True,
     kr_radius: float = 0.0,
     learn_membership: bool = False,
+    lambda_warmup: int = 0,
+    shaping_final: float = 0.3,
+    tsk_init: float = 1.0,
+    lambda_max: Optional[float] = None,
+    use_shield: bool = True,
 ) -> HFGConfig:
     # E: KR-Dual W2 bonus. If kr_radius > 0, enable DRO mode (dro_k=1) with
     # linear decay over the training budget; otherwise leave defaults off so
@@ -74,13 +79,35 @@ def build_cfg(
             learn_membership=True,
             membership_reg_lambda=1e-3,
         )
+    # λ warmup: kept for reproducibility but not recommended.
+    # Smoke AR1/seed0 at 10k warmup collapsed safety (cost 0.26 -> 8.55,
+    # success 0.20 -> 0.00). Warn loudly if someone tries it.
+    if lambda_warmup > 0:
+        import warnings
+        warnings.warn(
+            f"lambda_warmup={lambda_warmup} is deprecated: smoke AR1/seed0 showed "
+            "safety collapse (cost 0.26 -> 8.55, success 0.20 -> 0.00). "
+            "Keep at 0 unless you know why.",
+            UserWarning, stacklevel=2,
+        )
+    # Per-scenario lambda_max override (e.g. AR2 -> 5.0). If None, fall back
+    # to FuzzyConfig default (3.0). Scenario runner pops lambda_max out of
+    # ARM_SCENARIOS[scenario] before make_arm_env and forwards it here.
+    lambda_kwargs: dict = {}
+    if lambda_max is not None:
+        lambda_kwargs = dict(lambda_max=lambda_max)
     fuzzy = FuzzyConfig(
         cvar_weight=cvar_weight,
         use_fuzzy_lagrangian=use_fuzzy_lagrangian,
         use_expert_rules=use_expert_rules,
+        use_shield=use_shield,
         use_alpha_gate=use_alpha_gate,
+        lambda_warmup_steps=lambda_warmup,
+        reward_shaping_weight_init=tsk_init,
+        reward_shaping_weight_final=shaping_final,
         **kr_kwargs,
         **membership_kwargs,
+        **lambda_kwargs,
     )
     return HFGConfig(
         env=arm_cfg, fuzzy=fuzzy, algorithm=AlgorithmConfig(),
@@ -160,9 +187,20 @@ def evaluate(eval_env, agent, episodes: int = 10,
 EVAL_SEED = 12345
 
 
-def build_eval_env(scenario: str) -> object:
-    """Fresh env on a fixed seed for paired evaluation across agents."""
-    eval_env, _ = make_arm_env(seed=EVAL_SEED, **ARM_SCENARIOS[scenario])
+def build_eval_env(scenario: str, **overrides) -> object:
+    """Fresh env on a fixed seed for paired evaluation across agents.
+
+    ``overrides`` lets the CLI (e.g. ``--reach-radius``) leak into the eval env
+    so train and eval share the same task definition.
+    Non-env scenario keys (e.g. ``lambda_max``) are stripped so they don't
+    leak into make_arm_env as bogus ArmEnvConfig fields.
+    """
+    env_overrides = {
+        k: v for k, v in ARM_SCENARIOS[scenario].items()
+        if k not in NON_ENV_SCENARIO_KEYS
+    }
+    eval_env, _ = make_arm_env(
+        seed=EVAL_SEED, **env_overrides, **overrides)
     return eval_env
 
 
@@ -210,14 +248,23 @@ def train_off_policy(agent, env, steps: int, warmup: int, batch_size: int) -> Di
 
 def train_on_policy(agent, env, steps: int, rollout_len: int) -> Dict:
     obs, _ = env.reset()
+    # Feed the SAME unified per-step cost (UCC) every other constrained agent
+    # and the OmniSafe on-policy baselines see — not the binary
+    # constraint_violation flag. Otherwise cvar_ppo solves a different CMDP.
+    fz = agent.cfg.fuzzy
+    fcsd_target = env.cfg.fcsd_target
+    hard_w = getattr(fz, "hard_violation_cost_weight", 1.0)
+    soft_w = getattr(fz, "soft_violation_cost_weight", 0.1)
     n_updates = 0
     last = {}
     t0 = time.time()
     for step in range(steps):
         a = agent.select_action(obs)
         next_obs, info, done = env.step(a)
+        step_cost = unified_step_cost(
+            info.fcsd_min, info.hard_violated, fcsd_target, hard_w, soft_w)
         agent.store_reward_and_done(
-            float(info.reward), float(info.constraint_violation), done)
+            float(info.reward), float(step_cost), done)
         obs = next_obs
         if done:
             obs, _ = env.reset()
@@ -239,8 +286,14 @@ def main() -> None:
     p.add_argument("--warmup", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--rollout-len", type=int, default=2048)
+    # DEPRECATED (RQ3 cancelled 2026-12-06): fuzzy-CVaR tail-risk experiment
+    # was dropped from the final RQ plan. The plumbing below (and the
+    # `cvar_weight` field in CellFlags) is intentionally kept wired so the flag
+    # still parses, but DO NOT flip it to >0 for production runs. RQ scope is
+    # now RQ1 (main) + RQ2 (robustness) + RQ4 (ablations: -FuzzyCon /
+    # -FuzzyKnow / -Shield).
     p.add_argument("--cvar-weight", type=float, default=0.0,
-                   help="If >0, enables fuzzy-CVaR in hfg_sac (RQ3 run).")
+                   help="[DEPRECATED, RQ3 cancelled] do not set >0.")
     p.add_argument("--no-fuzzy-lagrangian", action="store_true",
                    help="RQ4 ablation: disable upper fuzzy-Lagrangian safety layer (-FuzzyCon).")
     p.add_argument("--no-expert-rules", action="store_true",
@@ -251,6 +304,33 @@ def main() -> None:
                    help="Ablation E: enable KR-Dual W2 worst-case cost-critic bonus with given initial radius (e.g. 0.1).")
     p.add_argument("--learn-membership", action="store_true",
                    help="Ablation F: enable MembershipAdapter (learnable sigmoid anchors) with L2 reg toward expert priors.")
+    p.add_argument("--lambda-warmup", type=int, default=0,
+                   help="[DEPRECATED — not recommended] hold lambda=0 for the first N updates. "
+                        "Smoke AR1/seed0 at 10k warmup collapsed safety (cost 0.26 -> 8.55, "
+                        "success 0.20 -> 0.00): without early safety pressure the policy learns "
+                        "to hard-constraint-breach, and the cost-critic cannot recover when "
+                        "lambda finally engages. Keep at 0.")
+    p.add_argument("--shaping-final", type=float, default=0.3,
+                   help="Tier-1: final TSK shaping weight after decay. Default 0.3 "
+                        "verified across 3 seeds on AR1/AR2/AR3: AR2 cost dropped "
+                        "~100x vs 0.1 (2.08 -> 0.02 mean) with no AR1/AR3 regression. "
+                        "Set to 0.0 via --no-tsk to disable the lower layer entirely.")
+    p.add_argument("--success-bonus", type=float, default=50.0,
+                   help="Tier-1: sparse success bonus on terminal success step (default 50.0; validated 30k AR1/AR3).")
+    p.add_argument("--progress-shaping", type=float, default=2.0,
+                   help="R1: potential-based dense progress shaping coeff (default 2.0; validated 30k AR1=0.40/AR3=0.50).")
+    p.add_argument("--reach-radius", type=float, default=0.20,
+                   help="R3: success radius (default 0.20; validated sufficient with sh=2.0).")
+    p.add_argument("--no-tsk", action="store_true",
+                   help="Diagnostic: disable TSK reward shaping entirely (weight=0). Keeps Fuzzy-Lagrangian + ArmShield only.")
+    p.add_argument("--no-shield", action="store_true",
+                   help="Shield 2x2 ablation: disable the hard ArmShield both inside "
+                        "hfg_sac and in the env, isolating the pure fuzzy-Lagrangian "
+                        "safety contribution.")
+    p.add_argument("--env-shield", action="store_true",
+                   help="Shield 2x2 ablation: enable the env-integral hard projection so "
+                        "any agent (e.g. safe_sac/SACLag) is trained behind the SAME "
+                        "joint-limit shield as hfg_sac.")
     # Default CPU: arm env 256x256 MLP + NumPy rollout benefits more from
     # parallel CPU workers than from CUDA on this laptop GPU.
     p.add_argument("--device", default="cpu")
@@ -266,6 +346,18 @@ def main() -> None:
 
     rows = []
     for scenario in scenarios:
+        # Split scenario overrides into env fields (ArmEnvConfig) and fuzzy
+        # fields (FuzzyConfig, e.g. lambda_max). make_arm_env would reject
+        # lambda_max as an unknown kwarg; build_cfg forwards it to FuzzyConfig.
+        scenario_overrides = ARM_SCENARIOS[scenario]
+        env_overrides = {
+            k: v for k, v in scenario_overrides.items()
+            if k not in NON_ENV_SCENARIO_KEYS
+        }
+        fuzzy_overrides = {
+            k: v for k, v in scenario_overrides.items()
+            if k in NON_ENV_SCENARIO_KEYS
+        }
         for seed in args.seeds:
             for agent_name in agents:
                 key = f"{scenario}/{agent_name}/seed{seed}"
@@ -273,7 +365,11 @@ def main() -> None:
                 try:
                     set_seed(seed)
                     env, arm_cfg = make_arm_env(
-                        seed=seed, **ARM_SCENARIOS[scenario])
+                        seed=seed, **env_overrides,
+                        success_bonus=args.success_bonus,
+                        progress_shaping_coeff=args.progress_shaping,
+                        target_reach_radius=args.reach_radius,
+                        use_shield=args.env_shield)
                     env.seed(seed)
                     cfg = build_cfg(
                         arm_cfg, device, args.cvar_weight,
@@ -282,6 +378,11 @@ def main() -> None:
                         use_alpha_gate=not args.no_alpha_gate,
                         kr_radius=args.kr_radius,
                         learn_membership=args.learn_membership,
+                        lambda_warmup=args.lambda_warmup,
+                        shaping_final=0.0 if args.no_tsk else args.shaping_final,
+                        tsk_init=0.0 if args.no_tsk else 1.0,
+                        lambda_max=fuzzy_overrides.get("lambda_max"),
+                        use_shield=not args.no_shield,
                     )
                     agent = make_agent(
                         agent_name, cfg, len(env.reset()[0]),
@@ -295,7 +396,9 @@ def main() -> None:
                             agent, env, args.steps, args.warmup, args.batch_size)
                     # Paired, deterministic evaluation on a fixed-seed env.
                     agent.eval()
-                    eval_env = build_eval_env(scenario)
+                    eval_env = build_eval_env(
+                        scenario, target_reach_radius=args.reach_radius,
+                        use_shield=args.env_shield)
                     eval_stats = evaluate(
                         eval_env, agent, fcsd_target=arm_cfg.fcsd_target)
                     cell = {

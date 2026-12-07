@@ -20,8 +20,13 @@ from gymnasium import spaces
 from omnisafe.envs.core import CMDP, env_register
 from omnisafe.typing import OmnisafeSpace
 
-from .arm_env import make_arm_env
-from .scenarios import ARM_SCENARIOS, SUPPORTED_ENV_IDS, env_id_to_scenario
+from .arm_env import make_arm_env, unified_step_cost
+from .scenarios import (
+    ARM_SCENARIOS,
+    NON_ENV_SCENARIO_KEYS,
+    SUPPORTED_ENV_IDS,
+    env_id_to_scenario,
+)
 
 
 @env_register
@@ -59,15 +64,27 @@ class OmniSafeArmEnv(CMDP):
         # handled by any wrapper — we do it ourselves.
         self._device = kwargs.get("device", torch.device("cpu"))
         scenario = env_id_to_scenario(env_id)
-        overrides = ARM_SCENARIOS[scenario]
+        # Strip non-env keys (e.g. lambda_max) so they don't leak into
+        # ArmEnvConfig as unknown kwargs.
+        overrides = {
+            k: v for k, v in ARM_SCENARIOS[scenario].items()
+            if k not in NON_ENV_SCENARIO_KEYS
+        }
+        # Shield 2x2 ablation: allow the env-integral hard projection to be
+        # enabled for OmniSafe baselines (defaults off → unchanged RQ1).
+        if kwargs.get("use_shield", False):
+            overrides["use_shield"] = True
         self._arm, self._arm_cfg = make_arm_env(seed=seed, **overrides)
 
         self._observation_space = spaces.Box(
-            low=-1.0, high=1.0, shape=(11,), dtype=np.float32)
+            low=-1.0, high=1.0, shape=self._arm.observation_space_shape,
+            dtype=np.float32)
         self._action_space = spaces.Box(
             low=-1.0, high=1.0, shape=(3,), dtype=np.float32)
         self._time_limit = self._arm_cfg.max_episode_steps
         self._fcsd_target = self._arm_cfg.fcsd_target
+        self._hard_w = getattr(self._arm_cfg, "hard_violation_cost_weight", 1.0)
+        self._soft_w = getattr(self._arm_cfg, "soft_violation_cost_weight", 0.1)
 
     @property
     def max_episode_steps(self) -> int:
@@ -85,8 +102,12 @@ class OmniSafeArmEnv(CMDP):
         a_np = action.cpu().numpy().squeeze()
         obs_np, env_info, terminated = self._arm.step(a_np)
 
-        # Continuous FCSD deficit cost projection.
-        cost_val = max(self._fcsd_target - env_info.fcsd_min, 0.0)
+        # Unified per-step cost (UCC §2.1): identical to the definition used by
+        # HFG-SAC / Safe-SAC / CSAC-LB / CVaR-PPO, so every algorithm is solving
+        # the same CMDP. Hard violation costs 1.0; a soft FCSD deficit 0.1/unit.
+        cost_val = unified_step_cost(
+            env_info.fcsd_min, env_info.hard_violated,
+            self._fcsd_target, self._hard_w, self._soft_w)
 
         truncated = self._arm.current_step >= self._arm.max_steps
 

@@ -24,7 +24,7 @@ import torch
 
 from hfg_arm.algorithms import make_agent
 from hfg_arm.buffers.replay_buffer import ReplayBuffer
-from hfg_arm.env.arm_env import make_arm_env
+from hfg_arm.env.arm_env import make_arm_env, unified_step_cost
 from hfg_arm.utils.config import (
     AlgorithmConfig,
     FuzzyConfig,
@@ -91,8 +91,12 @@ def run_one(agent_name: str, steps: int, seed: int, device: str) -> dict:
         for step in range(steps):
             a = agent.select_action(obs)
             next_obs, info, done = env.step(a)
+            step_cost = unified_step_cost(
+                info.fcsd_min, info.hard_violated, arm_cfg.fcsd_target,
+                cfg.fuzzy.hard_violation_cost_weight,
+                cfg.fuzzy.soft_violation_cost_weight)
             agent.store_reward_and_done(
-                float(info.reward), float(info.constraint_violation), done)
+                float(info.reward), float(step_cost), done)
             obs = next_obs
             if done:
                 obs, _ = env.reset()

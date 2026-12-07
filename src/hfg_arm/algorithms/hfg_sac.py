@@ -140,11 +140,20 @@ class HFGSAC(BaseAgent):
         # --- Fuzzy Layer 2: Fuzzy Reward Shaping ---
         # Arm mode: expert rule base over the aggregated arm safety channels
         # (mean_pos, max_vel, dist_to_target, success_progress) at obs[0..3].
-        rule_base = arm_expert_rule_base() if cfg.fuzzy.use_expert_rules else None
+        # The TSK potential consumes ONLY these 4 channels. Feeding the full
+        # obs (11/13-dim) diluted rule firing: torch.prod over uninitialized
+        # memberships on obs[4..] plus zero-consequent empty rules flattened
+        # the expert signal and made -FuzzyKnow non-equivalent. Structural
+        # size is pinned to the expert rule-base count so the ablation differs
+        # only in expert initialization, not capacity.
+        expert_rule_base = arm_expert_rule_base()
+        rule_base = expert_rule_base if cfg.fuzzy.use_expert_rules else None
+        self._shaper_input_dim = cfg.fuzzy.num_inputs  # 4 aggregated channels
         self.fuzzy_reward_shaper = FuzzyRewardShaper(
             cfg.fuzzy,
-            num_inputs=obs_dim,
+            num_inputs=self._shaper_input_dim,
             rule_base=rule_base,
+            num_rules=len(expert_rule_base),
         ).to(device)
 
         # --- Optimizers ---
@@ -184,6 +193,10 @@ class HFGSAC(BaseAgent):
             )
         )
         self._shield_act_penalty_mu = getattr(cfg.fuzzy, "shield_act_penalty_mu", 8.0)
+        # Hard-shield toggle for the shield 2x2 attribution ablation. When off,
+        # select_action / critic-target / actor all use RAW actions and the
+        # hinge penalty is zeroed; pair with an unshielded env.
+        self._use_shield = getattr(cfg.fuzzy, "use_shield", True)
 
         # B2: Hard/soft violation separation in cost-critic target.
         self._hard_thresh = getattr(cfg.fuzzy, "hard_violation_threshold", 0.5)
@@ -221,7 +234,10 @@ class HFGSAC(BaseAgent):
         self, state_t: torch.Tensor, action: torch.Tensor
     ) -> torch.Tensor:
         """Pure-torch ArmShield: project joint-velocity commands so the next
-        joint positions stay inside [pos_low+margin, pos_high-margin]."""
+        joint positions stay inside [pos_low+margin, pos_high-margin]. No-op
+        passthrough when the hard shield is disabled (2x2 ablation)."""
+        if not self._use_shield:
+            return action
         return self._arm_shield.apply(state_t, action)
 
     # ------------------------------------------------------------------
@@ -346,11 +362,12 @@ class HFGSAC(BaseAgent):
             self.fuzzy_reward_shaper.step()
 
         # --- Fuzzy reward shaping (potential-based) ---
+        # Feed only the 4 aggregated safety channels the expert rules consume.
         with torch.no_grad():
             shaped_rewards = self.fuzzy_reward_shaper.shape_reward(
                 rewards.unsqueeze(-1),
-                obs,
-                next_obs,
+                obs[:, :self._shaper_input_dim],
+                next_obs[:, :self._shaper_input_dim],
                 self.gamma,
                 dones=dones,
             ).squeeze(-1).view(-1)
@@ -450,7 +467,18 @@ class HFGSAC(BaseAgent):
         else:
             cost_hat = torch.zeros(obs.shape[0], device=self.device)
         if self._use_fuzzy_lagrangian:
-            constraint_penalty = (self.fuzzy_lagrangian.lambda_val * cost_hat).mean()
+            # Tier-1 lambda warmup: during the first lambda_warmup_steps updates
+            # the actor is trained on the pure SAC objective so it can learn the
+            # basic reach task before safety pressure ramps in. We still keep
+            # the cost-critic running (so it is already warm when λ engages).
+            warmup = getattr(self._fuzzy_cfg, "lambda_warmup_steps", 0)
+            if warmup > 0 and step < warmup:
+                lam_scale = 0.0
+            else:
+                lam_scale = 1.0
+            constraint_penalty = (
+                self.fuzzy_lagrangian.lambda_val * cost_hat
+            ).mean() * lam_scale
         else:
             constraint_penalty = torch.tensor(0.0, device=self.device)
 
@@ -528,8 +556,16 @@ class HFGSAC(BaseAgent):
             alpha_loss = torch.tensor(0.0, device=self.device)
 
         # --- Update Fuzzy-Lagrangian (lambda) ---
+        # Tier-1: hold lambda_val at 0 during warmup so the dual state does not
+        # grow while the actor is still ignoring the constraint.
         if self._use_fuzzy_lagrangian:
-            lambda_val = self.fuzzy_lagrangian.update_lambda(fcsd_min)
+            warmup = getattr(self._fuzzy_cfg, "lambda_warmup_steps", 0)
+            if warmup > 0 and step < warmup:
+                with torch.no_grad():
+                    self.fuzzy_lagrangian.lambda_val.fill_(0.0)
+                lambda_val = 0.0
+            else:
+                lambda_val = self.fuzzy_lagrangian.update_lambda(fcsd_min)
         else:
             lambda_val = 0.0
 

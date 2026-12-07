@@ -129,7 +129,10 @@ class CSACLB(BaseAgent):
         # --- Reward critic target ---
         with torch.no_grad():
             next_actions, next_log_probs, _ = self.actor.sample(next_obs)
-            nq1, nq2 = self.critic_target(next_obs, next_actions)
+            # Critic consumes actions on the stored (scaled) scale; the buffer
+            # holds act * action_space_high. Scale samples before the critic.
+            next_actions_scaled = next_actions * self.action_space_high
+            nq1, nq2 = self.critic_target(next_obs, next_actions_scaled)
             next_q = (
                 torch.min(nq1, nq2).view(-1) - self.alpha * next_log_probs.view(-1)
             )
@@ -137,7 +140,7 @@ class CSACLB(BaseAgent):
 
         # --- Cost critic target ---
         with torch.no_grad():
-            nc1, nc2 = self.cost_critic_target(next_obs, next_actions)
+            nc1, nc2 = self.cost_critic_target(next_obs, next_actions_scaled)
             next_c = torch.min(nc1, nc2).view(-1)
             per_step_cost = self._per_step_cost(fcsd_min).detach()
             target_c = per_step_cost + self.gamma * (1.0 - dones) * next_c
@@ -165,10 +168,11 @@ class CSACLB(BaseAgent):
 
         # --- Actor update with log-barrier ---
         new_actions, log_probs, _ = self.actor.sample(obs)
-        q1_new, q2_new = self.critic(obs, new_actions)
+        new_actions_scaled = new_actions * self.action_space_high
+        q1_new, q2_new = self.critic(obs, new_actions_scaled)
         min_q_new = torch.min(q1_new, q2_new).view(-1)
 
-        ac1, ac2 = self.cost_critic(obs, new_actions)
+        ac1, ac2 = self.cost_critic(obs, new_actions_scaled)
         cost_hat = torch.min(ac1, ac2).view(-1)
 
         # Log-barrier: -log(c - C_hat) / beta, singular at C_hat -> c.

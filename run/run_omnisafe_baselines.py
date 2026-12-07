@@ -90,11 +90,13 @@ OFF_POLICY = {"SAC", "SACLag", "SACPID", "DDPGLag"}
 # Calibrated constraint budget for our env: per-step cost = max(fcsd_target -
 # fcsd_min, 0) in [0, ~0.5]; over a 200-step episode cumulative cost is ~0..100.
 # OmniSafe's default cost_limit=25 is tuned for Safety-Gymnasium (binary cost,
-# 1000-step episodes); we set 20 -> average fcsd_min ~= 0.8, close to our
-# fcsd_target=0.9.
+# 1000-step episodes). Sweep results at 30k steps:
+#   cost_limit=5.0  -> succ=0.10, viol=0.00 (over-conservative)
+#   cost_limit=10.0 -> succ=0.40, viol=0.14 (moderate, chosen)
+#   cost_limit=20.0 -> succ=0.90, viol=0.39 (too loose)
 # NOTE: CPO/PCPO read cost_limit directly under algo_cfgs; the Lagrangian
 # family (SACLag/SACPID/DDPGLag/PPOLag/FOCOPS) reads it under lagrange_cfgs.
-COST_LIMIT = 20.0
+COST_LIMIT = 10.0
 # Trust-region methods: cost_limit is an algo_cfgs field.
 TRUST_REGION_ALGOS = {"CPO", "PCPO"}
 # Lagrangian / PID / first-order methods: cost_limit lives under lagrange_cfgs.
@@ -262,7 +264,6 @@ def _build_omnisafe_curve(agent, scenario: str, log_dir: Path,
     """
     import glob
     import torch
-    import numpy as np
     from hfg_arm.env.arm_env import make_arm_env
     from hfg_arm.env.scenarios import ARM_SCENARIOS
     ckpts = sorted(glob.glob(str(log_dir / "**" / "torch_save" / "*.pt"),
@@ -335,7 +336,11 @@ def _build_omnisafe_curve(agent, scenario: str, log_dir: Path,
 def run_one_cell(algo: str, scenario: str, seed: int, total_steps: int,
                  warmup: int, log_dir: Path,
                  spe_override: Optional[Dict[str, int]] = None,
-                 device: str = "cpu") -> None:
+                 device: str = "cpu",
+                 cost_limit: float = COST_LIMIT,
+                 lambda_lr: Optional[float] = None,
+                 lambda_init: Optional[float] = None,
+                 warmup_epochs: int = 0) -> None:
     """Execute one OmniSafe training run (called inside the spawned child).
 
     Writes ``done.json`` on success so the parent can skip completed cells.
@@ -370,9 +375,29 @@ def run_one_cell(algo: str, scenario: str, seed: int, total_steps: int,
     # Lagrangian family reads it under lagrange_cfgs.
     lagrange_cfgs: Dict = {}
     if omnisafe_algo in TRUST_REGION_ALGOS:
-        algo_cfgs["cost_limit"] = COST_LIMIT
+        algo_cfgs["cost_limit"] = cost_limit
     elif omnisafe_algo in LAGRANGIAN_ALGOS:
-        lagrange_cfgs["cost_limit"] = COST_LIMIT
+        lagrange_cfgs["cost_limit"] = cost_limit
+        # OmniSafe's SACLag defaults are lambda_lr=1e-5 / init=1e-3, which over
+        # 30 epochs moves lambda by <1e-3: the constraint is effectively off.
+        # Default to calibrated values (matching HFG-SAC lambda_lr=0.02, init=1.0)
+        # so the dual can actually equilibrate. lagrange_cfgs only exists for
+        # the Lagrangian/PID family — vanilla SAC / CPO reject these keys.
+        if lambda_lr is None:
+            lambda_lr = 0.02  # log-space ascent rate, matches HFG-SAC
+        if lambda_init is None:
+            lambda_init = 1.0  # starts at 1, grows/shrinks based on cost
+        lagrange_cfgs["lambda_lr"] = float(lambda_lr)
+        lagrange_cfgs["lagrangian_multiplier_init"] = float(lambda_init)
+    # THE gate that silently disables the dual. OmniSafe's off-policy default is
+    # algo_cfgs.warmup_epochs = 100 (= 200k steps at 2000 spe), and SACLag does
+    #   if self._epoch > warmup_epochs: self._lagrange.update_lagrange_multiplier(Jc)
+    # so in any run shorter than 100 epochs lambda never moves at all -- the
+    # agent is plain SAC with a decorative cost critic. Default to 0 so λ starts
+    # updating from epoch 1. Only CONSTRAINT algos define warmup_epochs; vanilla
+    # SAC's config rejects it with KeyError, so gate it accordingly.
+    if omnisafe_algo in (LAGRANGIAN_ALGOS & OFF_POLICY):
+        algo_cfgs["warmup_epochs"] = int(warmup_epochs)
 
     t0 = time.time()
     agent = omnisafe.Agent(
@@ -404,6 +429,10 @@ def run_one_cell(algo: str, scenario: str, seed: int, total_steps: int,
     done = {
         "algo": algo, "scenario": scenario, "seed": seed,
         "requested_steps": total_steps, "actual_steps": steps,
+        "cost_limit": cost_limit,
+        "lambda_lr": lambda_lr,
+        "lambda_init": lambda_init,
+        "warmup_epochs": warmup_epochs,
         "steps_per_epoch": spe_override.get(omnisafe_algo,
                                             STEPS_PER_EPOCH[omnisafe_algo]),
         "n_epochs": steps // spe_override.get(omnisafe_algo,
@@ -582,7 +611,7 @@ def parse_args() -> argparse.Namespace:
                    help="override seeds, e.g. --seeds 0 1 2")
     p.add_argument("--steps", type=int, default=None,
                    help="override total_steps for every RQ")
-    p.add_argument("--warmup", type=int, default=None,
+    p.add_argument("--warmup", type=int, default=1000,
                    help="override off-policy start_learning_steps")
     p.add_argument("--workers", type=int, default=None,
                    help="parallel cell workers (default: RQ block setting)")
@@ -606,6 +635,19 @@ def parse_args() -> argparse.Namespace:
     # Grid-mode override for spe (e.g. --ppo-spe 5000).
     p.add_argument("--ppo-spe", type=int, default=None,
                    help="override PPOLag steps_per_epoch for every RQ")
+    p.add_argument("--cost-limit", type=float, default=None,
+                   help="override the per-episode constraint budget for "
+                        "constraint algos (default: module COST_LIMIT)")
+    p.add_argument("--lambda-lr", type=float, default=None,
+                   help="override lagrange_cfgs.lambda_lr (OmniSafe default "
+                        "SACLag=1e-5 barely moves lambda)")
+    p.add_argument("--lambda-init", type=float, default=None,
+                   help="override lagrange_cfgs.lagrangian_multiplier_init")
+    p.add_argument("--warmup-epochs", type=int, default=0,
+                   help="algo_cfgs.warmup_epochs (OmniSafe default 100; "
+                        "SACLag gates the dual update on epoch > warmup_epochs, "
+                        "so at 60k steps / 2000 spe lambda never updates if left "
+                        "at 100. Default 0 = λ updates from epoch 1.)")
     return p.parse_args()
 
 
@@ -646,7 +688,12 @@ def main() -> None:
                      args.total_steps, args.warmup,
                      Path(args.log_dir) if args.log_dir else Path("."),
                      spe_override=spe_override,
-                     device=args.device or "cpu")
+                     device=args.device or "cpu",
+                     cost_limit=args.cost_limit if args.cost_limit is not None
+                     else COST_LIMIT,
+                     lambda_lr=args.lambda_lr,
+                     lambda_init=args.lambda_init,
+                     warmup_epochs=args.warmup_epochs)
         return
 
     # ----- grid mode (parent process) -----

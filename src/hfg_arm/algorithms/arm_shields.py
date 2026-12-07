@@ -76,3 +76,34 @@ class ArmShield:
     def activation_hinge(self, raw: torch.Tensor, shielded: torch.Tensor) -> torch.Tensor:
         """Mean deviation penalty between raw and shielded actions (scalar)."""
         return (raw - shielded).abs().mean()
+
+
+def project_actions_numpy(
+    pos_norm: "np.ndarray",
+    action: "np.ndarray",
+    pos_low: float = -1.0,
+    pos_high: float = 1.0,
+    vel_limit: float = 1.5,
+    dt: float = 0.05,
+    margin: float = 0.03,
+) -> "np.ndarray":
+    """NumPy twin of ``ArmShield.apply`` for env-integral deployment safety.
+
+    Projects joint-velocity commands so the next normalized joint position
+    stays inside ``[pos_low + margin, pos_high - margin]``. Sharing the exact
+    projection math between the torch agent-shield and this env-level hook lets
+    any agent be evaluated/trained behind the SAME hard safety guarantee
+    (required for the shield 2x2 attribution ablation).
+
+    Args:
+        pos_norm: Normalized joint positions, shape (..., J), each in [-1, 1].
+        action: Raw commands in [-1, 1], shape (..., J).
+    """
+    import numpy as np
+
+    vscale = vel_limit * dt
+    a_high = (pos_high - margin - pos_norm) / vscale
+    a_low = (pos_low + margin - pos_norm) / vscale
+    a_high = np.clip(a_high, -1.0, 1.0)
+    a_low = np.clip(a_low, -1.0, 1.0)
+    return np.clip(action, a_low, a_high)

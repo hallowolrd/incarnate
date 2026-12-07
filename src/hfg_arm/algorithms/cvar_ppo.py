@@ -117,11 +117,15 @@ class CVaRPPO(BaseAgent):
         self.batch_size = 64
 
         # CVaR terms — same tail convention as HFG-SAC fuzzy-CVaR.
+        # Budget calibration: returns_c is a GAE-discounted cumulative cost
+        # return (horizon ~1/(1-gamma)~100), so cv_budget defaults to 1.0
+        # (= per-step rho=0.01). lambda_tail_max=3 matches Safe-SAC / HFG-SAC
+        # so the tail penalty stays ~3% of the policy-gradient term.
         self.alpha = f.cvar_alpha
-        self.cvar_budget = float(getattr(a, "cv_budget", 0.1))
+        self.cvar_budget = float(getattr(a, "cv_budget", 1.0))
         self.lambda_tail = float(getattr(a, "cv_lambda_init", 1.0))
         self.lambda_tail_lr = float(getattr(a, "cv_lambda_lr", 0.01))
-        self.lambda_tail_max = 100.0
+        self.lambda_tail_max = 3.0
 
         self.policy = CVaRPPOPolicy(obs_dim, act_dim, a.hidden_dims).to(device)
         self.value = CVaRPPOValue(obs_dim, a.hidden_dims).to(device)
@@ -246,12 +250,19 @@ class CVaRPPO(BaseAgent):
         returns_c_t = torch.FloatTensor(returns_c).to(self.device)
 
         # --- VaR anchor: pinball loss on (detached) cost returns ---
-        # Quantile level = alpha, matching HFG-SAC's eta update convention.
+        # cvar_alpha is the TAIL probability (0.1), and the CVaR term uses
+        # 1/(1-alpha), which is tail-above-the-(1-alpha)-quantile. So eta must
+        # be the (1-alpha)=0.9 quantile, not the alpha=0.1 quantile.
+        quantile_tau = 1.0 - self.alpha
         diff = returns_c_t.detach() - self.eta
-        pinball_loss = (diff * (self.alpha - (diff < 0.0).float())).mean()
+        pinball_loss = (diff * (quantile_tau - (diff < 0.0).float())).mean()
         self.eta_optimizer.zero_grad()
         pinball_loss.backward()
         self.eta_optimizer.step()
+        # Cost (and its VaR anchor) are non-negative: keep eta in the feasible
+        # domain so the CVaR tail cannot be inflated by a negative anchor.
+        with torch.no_grad():
+            self.eta.clamp_(min=0.0)
 
         # --- CVaR estimate for the dual update (detached batch statistic) ---
         with torch.no_grad():

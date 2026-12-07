@@ -70,12 +70,17 @@ class FuzzySAC(BaseAgent):
             np.log(a.alpha), requires_grad=True, device=device
         )
 
-        # Fuzzy reward shaping (arm expert rules; no constraint protection)
-        rule_base = arm_expert_rule_base() if cfg.fuzzy.use_expert_rules else None
+        # Fuzzy reward shaping (arm expert rules; no constraint protection).
+        # Consumes only the 4 aggregated safety channels (obs[0..3]) — see
+        # hfg_sac for why feeding the full obs dilutes rule firing.
+        expert_rule_base = arm_expert_rule_base()
+        rule_base = expert_rule_base if cfg.fuzzy.use_expert_rules else None
+        self._shaper_input_dim = cfg.fuzzy.num_inputs
         self.fuzzy_reward_shaper = FuzzyRewardShaper(
             cfg.fuzzy,
-            num_inputs=obs_dim,
+            num_inputs=self._shaper_input_dim,
             rule_base=rule_base,
+            num_rules=len(expert_rule_base),
         ).to(device)
 
         # Optimizers
@@ -120,7 +125,10 @@ class FuzzySAC(BaseAgent):
         # F = -Phi(s), preserving Ng et al. policy-invariance).
         with torch.no_grad():
             shaped_rewards = self.fuzzy_reward_shaper.shape_reward(
-                rewards.unsqueeze(-1), obs, next_obs, self.gamma,
+                rewards.unsqueeze(-1),
+                obs[:, :self._shaper_input_dim],
+                next_obs[:, :self._shaper_input_dim],
+                self.gamma,
                 dones=dones,
             ).squeeze(-1).view(-1)
 

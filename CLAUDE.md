@@ -8,8 +8,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Research questions this code exists to support:
 - **RQ1**: `hfg_sac` vs. baselines across scenarios AR1/AR2/AR3 (full factorial runner).
-- **RQ3**: Fuzzy-CVaR tail-risk term (`--cvar-weight > 0`).
-- **RQ4**: Ablations `-FuzzyCon` (`--no-fuzzy-lagrangian`) and `-FuzzyKnow` (`--no-expert-rules`).
+- **RQ2**: Robustness on OOD scenarios AR4 (obs noise) / AR5 (action delay).
+- **RQ4**: Ablations `-FuzzyCon` (`--no-fuzzy-lagrangian`), `-FuzzyKnow` (`--no-expert-rules`), and `-Shield` (`use_shield_in_agent=False`).
+- ~~RQ3 (Fuzzy-CVaR tail risk)~~ cancelled 2026-12-06; `--cvar-weight` flag kept for compatibility but DO NOT enable.
 
 ## Common commands
 
@@ -19,15 +20,18 @@ The project uses a `src/` layout — set `PYTHONPATH=src` (Windows bash: `export
 # Smoke: short end-to-end sanity of each agent (exits non-zero on NaN/Inf)
 python -m run.smoke_arm --agents hfg_sac,sac,safe_sac,cvar_ppo --steps 2000
 
-# RQ1 full factorial: 7 agents x 3 scenarios x 5 seeds
-python -m run.run_experiments \
-    --agents hfg_sac,sac,safe_sac,fuzzy_sac,csac_lb,wcsac,cvar_ppo \
-    --scenarios AR1,AR2,AR3 --seeds 0 1 2 3 4 --steps 30000
+# Unified parallel runner: RQ1 (7 custom agents x AR1-3 x 5 seeds)
+python -m run.run_all --rq RQ1
 
-# RQ3 (Fuzzy-CVaR) / RQ4 ablations flip flags on the same runner:
-python -m run.run_experiments --cvar-weight 0.1 --steps 30000
-python -m run.run_experiments --no-fuzzy-lagrangian
-python -m run.run_experiments --no-expert-rules
+# RQ2 (robustness: AR4/AR5) / RQ4 (ablations: hfg_sac + 3 variants)
+python -m run.run_all --rq RQ2
+python -m run.run_all --rq RQ4
+
+# Quick verify (1 seed, 3k steps) before launching full grid
+python -m run.run_all --rq RQ1 --seeds 0 --steps 3000
+
+# Dry-run: print grid plan without executing
+python -m run.run_all --rq RQ1 --dry-run
 
 # Tests
 python -m pytest tests/ -q
