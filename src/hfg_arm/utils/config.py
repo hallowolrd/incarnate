@@ -143,6 +143,13 @@ class FuzzyConfig:
     # Shield margin (fraction of normalized joint range). 0.05 was too wide —
     # hinge never activated. 0.02 forces the actor to stay tightly in-band.
     shield_margin: float = 0.03
+    # TSK membership sigma override. Defaults of 0.08 (CLOSE) / 0.10 (NEAR_DONE)
+    # are narrower than AR4 obs_noise_std=0.1, causing rule-firing jitter at the
+    # approach phase. AR4 scenario sets these wider (0.15) so expert shaping
+    # stays stable under perceptual noise. None = use hard-coded default in
+    # fuzzy_rules.py.
+    tsk_sigma_close: Optional[float] = None
+    tsk_sigma_near_done: Optional[float] = None
     # B2: Cost-critic target separates hard violations (fcsd_min < threshold)
     # from soft shortfalls.
     hard_violation_threshold: float = 0.5

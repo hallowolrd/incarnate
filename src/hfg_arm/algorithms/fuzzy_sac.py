@@ -73,7 +73,10 @@ class FuzzySAC(BaseAgent):
         # Fuzzy reward shaping (arm expert rules; no constraint protection).
         # Consumes only the 4 aggregated safety channels (obs[0..3]) — see
         # hfg_sac for why feeding the full obs dilutes rule firing.
-        expert_rule_base = arm_expert_rule_base()
+        expert_rule_base = arm_expert_rule_base(
+            sigma_close=cfg.fuzzy.tsk_sigma_close or 0.08,
+            sigma_near_done=cfg.fuzzy.tsk_sigma_near_done or 0.10,
+        )
         rule_base = expert_rule_base if cfg.fuzzy.use_expert_rules else None
         self._shaper_input_dim = cfg.fuzzy.num_inputs
         self.fuzzy_reward_shaper = FuzzyRewardShaper(

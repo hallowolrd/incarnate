@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -34,6 +35,7 @@ from hfg_arm.utils.config import (
     HFGConfig,
 )
 from hfg_arm.utils.seed import set_seed
+from run.training_curve import EPOCH_STEPS, EpisodeTracker, TrainingCurveWriter
 
 # Agent registry split (off-policy replay vs on-policy rollout).
 OFF_POLICY_AGENTS: List[str] = [
@@ -142,33 +144,51 @@ def build_hfg_cfg(arm_cfg, device: str, scenario: str,
 
 
 def train_off_policy(agent, env, steps: int, warmup: int,
-                     batch_size: int = 256) -> Dict[str, Any]:
+                     batch_size: int = 256,
+                     log_dir: Optional[Path] = None,
+                     agent_name: str = "",
+                     fcsd_target: float = 0.9) -> Dict[str, Any]:
     """Standard off-policy loop with replay buffer.
 
     Time-limit truncation (``current_step >= max_steps`` without success) is
     stored as ``done=0`` so the critic bootstraps V(next_obs); only genuine
     success gets ``done=1``.
+
+    If ``log_dir`` is given, a ``progress.csv`` aligned to OmniSafe's epoch
+    cadence (one row per ``EPOCH_STEPS`` = 5000 env steps) is written next to
+    ``done.json``.
     """
     obs, _ = env.reset()
     obs_dim, act_dim = len(obs), len(env.action_high)
     buf = ReplayBuffer(obs_dim, act_dim, max_size=50000, device=agent.device)
     n_updates = 0
     last: Dict[str, float] = {}
+    tracker = EpisodeTracker()
+    writer = TrainingCurveWriter(log_dir, agent_name) if log_dir else None
+    if writer is not None:
+        writer.open()
     t0 = time.time()
     for step in range(steps):
         a = agent.select_action(obs)
         next_obs, info, done = env.step(a)
         terminal = bool(info.info.get("success", False))
+        step_cost = max(fcsd_target - float(info.fcsd_min), 0.0)
+        tracker.step(float(info.reward), step_cost)
         buf.add(obs, a, float(info.reward), next_obs, terminal,
                 fcsd=float(info.fcsd),
                 fcsd_min=float(info.fcsd_min),
                 constraint_cost=float(info.constraint_violation))
         obs = next_obs
         if done:
+            tracker.done(success=terminal)
             obs, _ = env.reset()
         if buf.size >= warmup:
             last = agent.update(buf.sample(batch_size), step)
             n_updates += 1
+        if writer is not None and (step + 1) % EPOCH_STEPS == 0:
+            writer.write_row(step + 1, tracker, last)
+    if writer is not None:
+        writer.close()
     return {
         "n_updates": n_updates,
         "wall_s": round(time.time() - t0, 1),
@@ -177,7 +197,9 @@ def train_off_policy(agent, env, steps: int, warmup: int,
 
 
 def train_on_policy(agent, env, steps: int, rollout_len: int,
-                     arm_cfg, fuzzy_cfg) -> Dict[str, Any]:
+                     arm_cfg, fuzzy_cfg,
+                     log_dir: Optional[Path] = None,
+                     agent_name: str = "") -> Dict[str, Any]:
     """On-policy rollout loop. Feeds the unified per-step cost (UCC)."""
     fcsd_target = arm_cfg.fcsd_target
     hard_w = getattr(fuzzy_cfg, "hard_violation_cost_weight", 1.0)
@@ -186,20 +208,32 @@ def train_on_policy(agent, env, steps: int, rollout_len: int,
     obs, _ = env.reset()
     n_updates = 0
     last: Dict[str, float] = {}
+    tracker = EpisodeTracker()
+    writer = TrainingCurveWriter(log_dir, agent_name) if log_dir else None
+    if writer is not None:
+        writer.open()
     t0 = time.time()
     for step in range(steps):
         a = agent.select_action(obs)
         next_obs, info, done = env.step(a)
         step_cost = unified_step_cost(
             info.fcsd_min, info.hard_violated, fcsd_target, hard_w, soft_w)
+        ep_cost_track = max(fcsd_target - float(info.fcsd_min), 0.0)
+        tracker.step(float(info.reward), ep_cost_track)
         agent.store_reward_and_done(
             float(info.reward), float(step_cost), done)
         obs = next_obs
         if done:
+            terminal = bool(info.info.get("success", False))
+            tracker.done(success=terminal)
             obs, _ = env.reset()
         if (step + 1) % rollout_len == 0:
             last = agent.update({}, step)
             n_updates += 1
+        if writer is not None and (step + 1) % EPOCH_STEPS == 0:
+            writer.write_row(step + 1, tracker, last)
+    if writer is not None:
+        writer.close()
     return {
         "n_updates": n_updates,
         "wall_s": round(time.time() - t0, 1),
@@ -258,10 +292,13 @@ def run_one_cell(agent_name: str, scenario: str, seed: int,
                  steps: int, flags: CellFlags, device: str,
                  warmup: int = 1000, batch_size: int = 256,
                  rollout_len: int = 2048,
-                 eval_episodes: int = 10) -> Dict[str, Any]:
+                 eval_episodes: int = 10,
+                 log_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Full train+eval cycle for one (agent, scenario, seed) cell.
 
     Shared by the serial runner and the parallel subprocess runner.
+    If ``log_dir`` is given, training-curve rows are written to
+    ``<log_dir>/progress.csv`` (OmniSafe-aligned, one row per 5k steps).
     """
     set_seed(seed)
     env, arm_cfg = build_cell_env(scenario, seed, flags)
@@ -274,10 +311,13 @@ def run_one_cell(agent_name: str, scenario: str, seed: int,
 
     if agent_name in ON_POLICY_AGENTS:
         train_info = train_on_policy(
-            agent, env, steps, rollout_len, arm_cfg, cfg.fuzzy)
+            agent, env, steps, rollout_len, arm_cfg, cfg.fuzzy,
+            log_dir=log_dir, agent_name=agent_name)
     else:
         train_info = train_off_policy(
-            agent, env, steps, warmup, batch_size)
+            agent, env, steps, warmup, batch_size,
+            log_dir=log_dir, agent_name=agent_name,
+            fcsd_target=arm_cfg.fcsd_target)
 
     agent.eval()
     eval_env = build_eval_env(scenario, flags)

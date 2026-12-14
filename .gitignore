@@ -24,6 +24,6 @@ outputs/
 
 # Local experiment result dumps (1.8G, regenerable)
 实验结果/
-outputs/chore(run): default experiment device to CPU with 4-worker parallelism
-outputs_refactor_hfg_arm_experiment_pipeline_overhaul
 outputs_chore(run): default experiment device to CPU with 4-worker parallelism
+outputs_fix(algorithms): correct 4 confirmed baseline bugs and unify per-step cost
+outputs_refactor_hfg_arm_experiment_pipeline_overhaul

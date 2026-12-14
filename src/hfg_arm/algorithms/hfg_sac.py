@@ -146,7 +146,10 @@ class HFGSAC(BaseAgent):
         # the expert signal and made -FuzzyKnow non-equivalent. Structural
         # size is pinned to the expert rule-base count so the ablation differs
         # only in expert initialization, not capacity.
-        expert_rule_base = arm_expert_rule_base()
+        expert_rule_base = arm_expert_rule_base(
+            sigma_close=cfg.fuzzy.tsk_sigma_close or 0.08,
+            sigma_near_done=cfg.fuzzy.tsk_sigma_near_done or 0.10,
+        )
         rule_base = expert_rule_base if cfg.fuzzy.use_expert_rules else None
         self._shaper_input_dim = cfg.fuzzy.num_inputs  # 4 aggregated channels
         self.fuzzy_reward_shaper = FuzzyRewardShaper(

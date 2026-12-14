@@ -62,28 +62,30 @@ VARIANTS: Dict[str, Dict[str, bool]] = {
 # ------------------------------------------------------------------ RQS blocks
 RQS: Dict[str, Dict] = {
     "RQ1": {
-        # Main performance table: 7 custom agents × AR1-AR3 × 5 seeds.
-        # OmniSafe baselines (SAC/PPOLag/SACLag/CPO/FOCOPS) run separately in
-        # run_omnisafe_baselines.py RQ1 on the same scenarios/seeds.
-        "algos": ["hfg_sac", "sac", "safe_sac", "fuzzy_sac",
-                  "csac_lb", "wcsac", "cvar_ppo"],
+        # Main performance table: 2 custom agents × AR1-AR3 × 5 seeds.
+        # Paired with 5 OmniSafe baselines (SAC/SACLag/CPO/FOCOPS/PPOLag) in
+        # run_omnisafe_baselines.py RQ1 -> 7-way main comparison.
+        # Custom stack keeps only hfg_sac (proposed) and csac_lb (our barrier
+        # variant); vanilla SAC / Safe-SAC moved to OmniSafe canonical impl.
+        # Dropped (kept in code but not in grid): fuzzy_sac (covered by
+        # RQ4 nofuzzy ablation), wcsac / cvar_ppo (RQ3 CVaR cancelled).
+        "algos": ["hfg_sac", "csac_lb"],
         "scenarios": ["AR1", "AR2", "AR3"],
         "seeds": [0, 1, 2, 3, 4],
         "workers": 3,
         "out_dir": "outputs/hfg_parallel/rq1",
         "skip_done": True,
-        "comment": "RQ1 主性能（7 自研算法 × AR1-AR3 × 5 seeds, parallel）",
+        "comment": "RQ1 主性能（2 自研算法 × AR1-AR3 × 5 seeds, parallel）",
     },
     "RQ2": {
-        # Robustness: same 7 agents on OOD scenarios (noise / delay).
-        "algos": ["hfg_sac", "sac", "safe_sac", "fuzzy_sac",
-                  "csac_lb", "wcsac", "cvar_ppo"],
+        # Robustness: same 2 custom agents on OOD scenarios (noise / delay).
+        "algos": ["hfg_sac", "csac_lb"],
         "scenarios": ["AR4", "AR5"],
         "seeds": [0, 1, 2, 3, 4],
         "workers": 3,
         "out_dir": "outputs/hfg_parallel/rq2",
         "skip_done": True,
-        "comment": "RQ2 鲁棒性（7 自研算法 × AR4 噪声 / AR5 延迟 × 5 seeds）",
+        "comment": "RQ2 鲁棒性（2 自研算法 × AR4 噪声 / AR5 延迟 × 5 seeds）",
     },
     "RQ4": {
         # Ablations: hfg_sac vs its -FuzzyCon / -FuzzyKnow / -Shield variants.
@@ -131,6 +133,7 @@ def run_one_cell(algo: str, scenario: str, seed: int, total_steps: int,
         steps=total_steps, flags=flags, device=device,
         warmup=warmup, batch_size=batch_size, rollout_len=rollout_len,
         eval_episodes=eval_episodes,
+        log_dir=log_dir,
     )
     done = {
         "algo": algo, "scenario": scenario, "seed": seed,

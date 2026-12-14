@@ -113,14 +113,14 @@ SCENARIO_TO_ENV_ID = {
 # interfere. Override any field from the CLI (--algos/--scenarios/--seeds/...).
 RQS: Dict[str, Dict] = {
     "RQ1": {
-        # Main comparison: unified 5-algo subset across RQ1/RQ2.
-        # SAC = unconstrained floor; PPOLag = on-policy Lagrangian;
-        # SACLag = off-policy Lagrangian (same family as hfg_sac);
-        # CPO = 2nd-order trust-region; FOCOPS = first-order constrained PG.
+        # Main comparison: 5 OmniSafe baselines paired with 2 custom-stack
+        # agents (hfg_sac, csac_lb) -> 7-way main table.
+        # SAC = vanilla off-policy (unconstrained); SACLag = off-policy
+        # Lagrangian; CPO = 2nd-order trust-region; FOCOPS = first-order
+        # constrained PG; PPOLag = on-policy Lagrangian.
+        # Custom sac / safe_sac dropped in favor of OmniSafe canonical impl.
         # On-policy algos default spe=20000 -> only 3 epochs; override spe=5000.
-        # workers=4 on CPU: per-worker thread budget auto-capped at
-        # cores*0.8/n_workers = ~4 threads; total ~16 threads on i9-13905H.
-        "algos": ["SAC", "PPOLag", "SACLag", "CPO", "FOCOPS"],
+        "algos": ["SAC", "SACLag", "CPO", "FOCOPS", "PPOLag"],
         "scenarios": ["AR1", "AR2", "AR3"],
         "seeds": [0, 1, 2, 3, 4],
         "spe_override": {"PPOLag": 5000, "CPO": 5000, "FOCOPS": 5000},
@@ -130,8 +130,8 @@ RQS: Dict[str, Dict] = {
         "comment": "RQ1 主对比（5 OmniSafe baseline × AR1-AR3 × 5 seeds, CPU 4 workers）",
     },
     "RQ2": {
-        # Robustness: SAME 5 algos as RQ1 on OOD scenarios (noise / delay).
-        "algos": ["SAC", "PPOLag", "SACLag", "CPO", "FOCOPS"],
+        # Robustness: SAME 5 OmniSafe baselines on OOD scenarios (noise / delay).
+        "algos": ["SAC", "SACLag", "CPO", "FOCOPS", "PPOLag"],
         "scenarios": ["AR4", "AR5"],
         "seeds": [0, 1, 2, 3, 4],
         "spe_override": {"PPOLag": 5000, "CPO": 5000, "FOCOPS": 5000},

@@ -143,7 +143,10 @@ class FuzzyRuleBase:
 
 # --- Expert rule base for robotic-arm safe operation ---
 
-def arm_expert_rule_base() -> FuzzyRuleBase:
+def arm_expert_rule_base(
+    sigma_close: float = 0.08,
+    sigma_near_done: float = 0.10,
+) -> FuzzyRuleBase:
     """Expert rule base for arm safety (ArmEnv, planar 3-DOF).
 
     Encodes operating heuristics on the first four observation channels of
@@ -157,6 +160,11 @@ def arm_expert_rule_base() -> FuzzyRuleBase:
     state, low = risky/undesirable state. Potential-based shaping then guides
     the policy away from states that lead toward a joint-limit or velocity
     breach, and toward states that progress the reach task.
+
+    ``sigma_close`` / ``sigma_near_done`` override the Gaussian kernel widths
+    for the CLOSE (input_2) and NEAR_DONE (input_3) sets. AR4 (obs noise=0.1)
+    widens these to 0.15 so the "approach target" expert bonus stays stable
+    under perceptual noise; default 0.08/0.10 are tuned for noise-free AR1/2/3.
     """
     rb = FuzzyRuleBase()
 
@@ -171,12 +179,12 @@ def arm_expert_rule_base() -> FuzzyRuleBase:
         FuzzySetDef("HIGH", 0.85, 0.12),
     ])
     rb.add_input_sets("input_2", [  # dist_to_target
-        FuzzySetDef("CLOSE", 0.1, 0.08),
+        FuzzySetDef("CLOSE", 0.1, sigma_close),
         FuzzySetDef("FAR", 0.7, 0.15),
     ])
     rb.add_input_sets("input_3", [  # success_progress
         FuzzySetDef("EARLY", 0.2, 0.12),
-        FuzzySetDef("NEAR_DONE", 0.85, 0.1),
+        FuzzySetDef("NEAR_DONE", 0.85, sigma_near_done),
     ])
 
     rules = [
