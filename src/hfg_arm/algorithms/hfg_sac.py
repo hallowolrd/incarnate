@@ -204,7 +204,7 @@ class HFGSAC(BaseAgent):
         # B2: Hard/soft violation separation in cost-critic target.
         self._hard_thresh = getattr(cfg.fuzzy, "hard_violation_threshold", 0.5)
         self._hard_w = getattr(cfg.fuzzy, "hard_violation_cost_weight", 1.0)
-        self._soft_w = getattr(cfg.fuzzy, "soft_violation_cost_weight", 0.1)
+        self._soft_w = getattr(cfg.fuzzy, "soft_violation_cost_weight", 1.0)
 
         self.gamma = a.gamma
         self.tau = a.tau
@@ -392,10 +392,14 @@ class HFGSAC(BaseAgent):
             )
             target_q = shaped_rewards + self.gamma * (1.0 - dones) * next_q
 
-            # Cost critic target (reuse same next_actions)
+            # Cost critic target (reuse same next_actions).
+            # Use max not min: on small-magnitude cost signals (~0.02/step),
+            # the min operator creates a systematic negative bias (random head
+            # variance ±0.3 dominates), which then feeds back into negative
+            # cost-Q estimates. Reward Q keeps min for overestimation control.
             if self._use_cost_critic:
                 nc1, nc2 = self.cost_critic_target(next_obs, next_actions_scaled)
-                next_c = torch.min(nc1, nc2).view(-1)
+                next_c = torch.max(nc1, nc2).view(-1)
             else:
                 next_c = torch.zeros_like(rewards)
 
@@ -466,7 +470,8 @@ class HFGSAC(BaseAgent):
 
         if self._use_cost_critic:
             cost_q1_new, cost_q2_new = self.cost_critic(obs, shielded_actions_scaled)
-            cost_hat = torch.min(cost_q1_new, cost_q2_new).view(-1)
+            # max not min: avoid systematic negative bias on small-magnitude cost Q
+            cost_hat = torch.max(cost_q1_new, cost_q2_new).view(-1)
         else:
             cost_hat = torch.zeros(obs.shape[0], device=self.device)
         if self._use_fuzzy_lagrangian:

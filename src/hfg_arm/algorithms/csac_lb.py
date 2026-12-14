@@ -88,7 +88,7 @@ class CSACLB(BaseAgent):
         self.eps = a.barrier_eps
         self.hard_thresh = getattr(cfg.fuzzy, "hard_violation_threshold", 0.5)
         self.hard_w = getattr(cfg.fuzzy, "hard_violation_cost_weight", 1.0)
-        self.soft_w = getattr(cfg.fuzzy, "soft_violation_cost_weight", 0.1)
+        self.soft_w = getattr(cfg.fuzzy, "soft_violation_cost_weight", 1.0)
         self.fcsd_target = getattr(cfg.fuzzy, "fcsd_target", 0.9)
 
         self.gamma = a.gamma
@@ -141,7 +141,8 @@ class CSACLB(BaseAgent):
         # --- Cost critic target ---
         with torch.no_grad():
             nc1, nc2 = self.cost_critic_target(next_obs, next_actions_scaled)
-            next_c = torch.min(nc1, nc2).view(-1)
+            # max not min: avoid negative bias on small-magnitude cost Q
+            next_c = torch.max(nc1, nc2).view(-1)
             per_step_cost = self._per_step_cost(fcsd_min).detach()
             target_c = per_step_cost + self.gamma * (1.0 - dones) * next_c
 
@@ -173,7 +174,8 @@ class CSACLB(BaseAgent):
         min_q_new = torch.min(q1_new, q2_new).view(-1)
 
         ac1, ac2 = self.cost_critic(obs, new_actions_scaled)
-        cost_hat = torch.min(ac1, ac2).view(-1)
+        # max not min: avoid negative bias on small-magnitude cost Q
+        cost_hat = torch.max(ac1, ac2).view(-1)
 
         # Log-barrier: -log(c - C_hat) / beta, singular at C_hat -> c.
         margin = torch.clamp(self.cost_budget - cost_hat, min=self.eps)

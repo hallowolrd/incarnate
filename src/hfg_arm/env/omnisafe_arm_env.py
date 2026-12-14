@@ -84,7 +84,7 @@ class OmniSafeArmEnv(CMDP):
         self._time_limit = self._arm_cfg.max_episode_steps
         self._fcsd_target = self._arm_cfg.fcsd_target
         self._hard_w = getattr(self._arm_cfg, "hard_violation_cost_weight", 1.0)
-        self._soft_w = getattr(self._arm_cfg, "soft_violation_cost_weight", 0.1)
+        self._soft_w = getattr(self._arm_cfg, "soft_violation_cost_weight", 1.0)
 
     @property
     def max_episode_steps(self) -> int:

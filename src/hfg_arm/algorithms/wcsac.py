@@ -96,7 +96,7 @@ class WCSAC(BaseAgent):
         # Per-step cost signal (B2 hard/soft split, shared with Safe-SAC).
         self.hard_thresh = getattr(f, "hard_violation_threshold", 0.5)
         self.hard_w = getattr(f, "hard_violation_cost_weight", 1.0)
-        self.soft_w = getattr(f, "soft_violation_cost_weight", 0.1)
+        self.soft_w = getattr(f, "soft_violation_cost_weight", 1.0)
         self.fcsd_target = getattr(f, "fcsd_target", 0.9)
 
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=a.lr_actor)
@@ -170,7 +170,8 @@ class WCSAC(BaseAgent):
         per_step_cost = self._per_step_cost(fcsd_min)
         with torch.no_grad():
             nc1, nc2 = self.cost_critic_target(next_obs, next_actions_scaled)
-            next_c = torch.min(nc1, nc2).view(-1)
+            # max not min: avoid negative bias on small-magnitude cost Q
+            next_c = torch.max(nc1, nc2).view(-1)
             target_c = per_step_cost.detach() + self.gamma * (1.0 - dones) * next_c
 
         cc1, cc2 = self.cost_critic(obs, actions)
@@ -187,7 +188,8 @@ class WCSAC(BaseAgent):
         new_actions, log_probs, _ = self.actor.sample(obs)
         new_actions_scaled = new_actions * self.action_space_high
         q = torch.min(*self.critic(obs, new_actions_scaled)).view(-1)
-        cost_hat = torch.min(*self.cost_critic(obs, new_actions_scaled)).view(-1)
+        # max not min: avoid negative bias on small-magnitude cost Q
+        cost_hat = torch.max(*self.cost_critic(obs, new_actions_scaled)).view(-1)
 
         eta_d = self.eta.detach()
         # CVaR_alpha over the batch's cost-hat distribution.

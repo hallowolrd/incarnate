@@ -86,7 +86,7 @@ Action (3) = joint velocity commands in `[-1, 1] * joint_velocity_limit`; integr
 - `fcsd_min` (worst constraint — this is what drives the cost critic and λ)
 - `hard_violated` = `fcsd_min < hard_violation_threshold` (0.5)
 
-Cost-critic targets split hard vs. soft violations (`B2`): hard steps get weight `hard_violation_cost_weight=1.0`, soft shortfalls get `soft_violation_cost_weight=0.1 * clamp(fcsd_target − fcsd_min, min=0)`. If you change `hard_violation_threshold` in config, also update `ArmEnv._hard_thresh` — they must agree.
+Cost-critic targets split hard vs. soft violations (`B2`): hard steps get weight `hard_violation_cost_weight=1.0`, soft shortfalls get `soft_violation_cost_weight=1.0 * clamp(fcsd_target − fcsd_min, min=0)` (was 0.1; changed so train-time cost matches eval-time `episodic_cost_return`). If you change `hard_violation_threshold` in config, also update `ArmEnv._hard_thresh` — they must agree.
 
 ### Off-policy vs. on-policy split
 

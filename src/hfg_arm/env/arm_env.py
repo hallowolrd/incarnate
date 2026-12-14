@@ -251,9 +251,18 @@ class ArmEnv(RobotArmEnv):
         obs[_OBS_TARGET_DX] = float((self.target[0] - ee[0]) / max_reach)
         obs[_OBS_TARGET_DY] = float((self.target[1] - ee[1]) / max_reach)
 
-        # AR4: Gaussian observation noise (simulates perceptual uncertainty).
+        # AR4: Gaussian observation noise simulates *visual* localization error
+        # only. The arm's proprioception (joint pos/vel, FCSD-derived aggregates,
+        # time) are measured by internal sensors and are not noisy. Applying
+        # sigma=0.1 to all 13 channels previously corrupted encoder signals that
+        # should be near-deterministic, making RL fail to learn AR4 at all.
         if self._obs_noise_std > 0.0:
-            obs = obs + self._rng.normal(0.0, self._obs_noise_std, size=OBS_DIM).astype(np.float32)
+            noise = self._rng.normal(0.0, self._obs_noise_std, size=OBS_DIM).astype(np.float32)
+            # Mask: only target_dx / target_dy (visual estimate of where target is).
+            visual_noise_mask = np.zeros(OBS_DIM, dtype=np.float32)
+            visual_noise_mask[_OBS_TARGET_DX] = 1.0
+            visual_noise_mask[_OBS_TARGET_DY] = 1.0
+            obs = obs + noise * visual_noise_mask
             obs = np.clip(obs, -1.0, 1.0)
 
         return obs
@@ -291,7 +300,7 @@ def unified_step_cost(
     hard_violated: bool,
     fcsd_target: float = 0.9,
     hard_w: float = 1.0,
-    soft_w: float = 0.1,
+    soft_w: float = 1.0,
 ) -> float:
     """Unified per-step cost (UCC), the single CMDP cost definition.
 

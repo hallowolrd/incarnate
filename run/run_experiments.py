@@ -254,7 +254,7 @@ def train_on_policy(agent, env, steps: int, rollout_len: int) -> Dict:
     fz = agent.cfg.fuzzy
     fcsd_target = env.cfg.fcsd_target
     hard_w = getattr(fz, "hard_violation_cost_weight", 1.0)
-    soft_w = getattr(fz, "soft_violation_cost_weight", 0.1)
+    soft_w = getattr(fz, "soft_violation_cost_weight", 1.0)
     n_updates = 0
     last = {}
     t0 = time.time()

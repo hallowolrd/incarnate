@@ -154,7 +154,12 @@ class FuzzyConfig:
     # from soft shortfalls.
     hard_violation_threshold: float = 0.5
     hard_violation_cost_weight: float = 1.0
-    soft_violation_cost_weight: float = 0.1
+    # Soft deficit weight: set to 1.0 so train-time cost matches eval-time
+    # episodic_cost_return = max(fcsd_target - fcsd_min, 0). Previously 0.1
+    # created a 10x train/eval mismatch. HFG-SAC is unaffected because its
+    # fcsd_min saturates > 0.9 (deficit = 0); WCSAC (fcsd~0.54) is the main
+    # consumer.
+    soft_violation_cost_weight: float = 1.0
     # Dual-equilibrium control: when the batch has zero hard violations AND
     # fcsd is above target (soft surplus), lambda DECAYS gently so the
     # multiplier reaches a stable equilibrium instead of being pinned at the

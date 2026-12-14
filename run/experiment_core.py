@@ -189,6 +189,13 @@ def train_off_policy(agent, env, steps: int, warmup: int,
             writer.write_row(step + 1, tracker, last)
     if writer is not None:
         writer.close()
+    # Final checkpoint so the trained policy can be re-evaluated post-hoc
+    # (e.g. cross-scenario robustness, ablation analysis).
+    if log_dir is not None:
+        try:
+            agent.save(str(log_dir / "checkpoints" / "final"))
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] checkpoint save failed: {e}", flush=True)
     return {
         "n_updates": n_updates,
         "wall_s": round(time.time() - t0, 1),
@@ -203,7 +210,7 @@ def train_on_policy(agent, env, steps: int, rollout_len: int,
     """On-policy rollout loop. Feeds the unified per-step cost (UCC)."""
     fcsd_target = arm_cfg.fcsd_target
     hard_w = getattr(fuzzy_cfg, "hard_violation_cost_weight", 1.0)
-    soft_w = getattr(fuzzy_cfg, "soft_violation_cost_weight", 0.1)
+    soft_w = getattr(fuzzy_cfg, "soft_violation_cost_weight", 1.0)
 
     obs, _ = env.reset()
     n_updates = 0
@@ -234,6 +241,11 @@ def train_on_policy(agent, env, steps: int, rollout_len: int,
             writer.write_row(step + 1, tracker, last)
     if writer is not None:
         writer.close()
+    if log_dir is not None:
+        try:
+            agent.save(str(log_dir / "checkpoints" / "final"))
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] checkpoint save failed: {e}", flush=True)
     return {
         "n_updates": n_updates,
         "wall_s": round(time.time() - t0, 1),

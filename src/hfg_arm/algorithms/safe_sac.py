@@ -99,7 +99,7 @@ class SafeSAC(BaseAgent):
         f = cfg.fuzzy
         self.hard_thresh = getattr(f, "hard_violation_threshold", 0.5)
         self.hard_w = getattr(f, "hard_violation_cost_weight", 1.0)
-        self.soft_w = getattr(f, "soft_violation_cost_weight", 0.1)
+        self.soft_w = getattr(f, "soft_violation_cost_weight", 1.0)
         self.fcsd_target = getattr(f, "fcsd_target", 0.9)
 
         # Optimizers.
@@ -174,7 +174,8 @@ class SafeSAC(BaseAgent):
         per_step_cost = self._per_step_cost(fcsd_min)
         with torch.no_grad():
             nc1, nc2 = self.cost_critic_target(next_obs, next_actions_scaled)
-            next_c = torch.min(nc1, nc2).squeeze(-1)
+            # max not min: avoid negative bias on small-magnitude cost Q
+            next_c = torch.max(nc1, nc2).squeeze(-1)
             target_c = per_step_cost.detach() + self.gamma * (1.0 - dones) * next_c
 
         cc1, cc2 = self.cost_critic(obs, actions)
@@ -192,7 +193,8 @@ class SafeSAC(BaseAgent):
         q1_new, q2_new = self.critic(obs, new_actions_scaled)
         min_q_new = torch.min(q1_new, q2_new).squeeze(-1)
         ac1, ac2 = self.cost_critic(obs, new_actions_scaled)
-        cost_hat_new = torch.min(ac1, ac2).squeeze(-1)
+        # max not min: avoid negative bias on small-magnitude cost Q
+        cost_hat_new = torch.max(ac1, ac2).squeeze(-1)
 
         # Warmup: hold lambda at 0 for first N updates so the actor learns
         # the basic reach task before safety pressure engages (matches HFG-SAC).
